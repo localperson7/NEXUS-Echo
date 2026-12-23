@@ -1,0 +1,22 @@
+[package]
+name = "ane-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Alice Nexus Edition — local, read-only control-center backend (prototype ANE-00)"
+publish = false
+license = "UNLICENSED"
+
+[dependencies]
+serde_json = "1.0"
+
+[[bin]]
+name = "ane-backend"
+path = "src/main.rs"
+
+[lib]
+name = "ane_backend"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true

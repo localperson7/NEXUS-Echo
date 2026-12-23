@@ -1,0 +1,23 @@
+# Local configuration and anything secret-shaped
+ane.local.conf
+*.local.conf
+.env
+.env.*
+*.pem
+*.key
+id_*
+known_hosts
+
+# Discovery reports contain LAN addresses — keep them out of git
+discovery/
+
+# Build output / deps
+backend/target/
+frontend/node_modules/
+frontend/dist/
+*.log
+.DS_Store
+
+# Local snapshots and browser-check artefacts (kept on disk, not in git)
+.backups/
+.playwright-mcp/
