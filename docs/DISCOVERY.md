@@ -19,7 +19,7 @@ ANE-00 создавался в изолированном облачном ок�
 ## Как провести разведку (только чтение, ревизия 2 скрипта)
 
 ```fish
-cd ~/Projects/Alice-Nexus-Edition
+cd ~/Projects/Untitled/Untitled-Echo
 bash scripts/probe-readonly.sh --plan          # показать все действия, ничего не выполняя
 bash scripts/probe-readonly.sh --host <IP колонки> --yapanel ~/Projects/yapanel-web
 # опционально, только если ключ колонки уже есть в ~/.ssh/known_hosts:

@@ -59,7 +59,7 @@ pub fn now_ms() -> f64 {
 pub fn health(state: &AppState) -> Json {
     Json::obj()
         .field("ok", Json::Bool(true))
-        .field("name", Json::str("Alice Nexus Edition backend"))
+        .field("name", Json::str("Untitled Echo backend"))
         .field("version", Json::str(VERSION))
         .field("read_only", Json::Bool(!state.config.spotify_controls_enabled() && !state.config.clock_writes_enabled() && !state.config.rgb_writes_enabled()))
         .field("device_configured", Json::Bool(state.config.device_host.is_some()))

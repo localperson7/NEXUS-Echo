@@ -51,7 +51,7 @@ test("terminal facts print only what the device reported", () => {
   assert.equal(rows.CPU, "Amlogic AXG (4) @ 1.2 GHz");
   assert.equal(rows.Uptime, "1 day, 1 hour, 1 min");
   assert.equal(rows.Memory, "145.7 MiB / 238.3 MiB (61%)");
-  // The terminal is Alice's: no panel/Nexus line.
+  // The terminal is Alice's: no panel line.
   assert.equal(rows.Panel, undefined);
   assert.equal(rows.Spotify, "paused: Track — Artist");
   // No temperature and no /data reading → those lines are absent, not "0".

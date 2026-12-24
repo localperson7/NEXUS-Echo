@@ -21,3 +21,6 @@ frontend/dist/
 # Local snapshots and browser-check artefacts (kept on disk, not in git)
 .backups/
 .playwright-mcp/
+
+# Local knowledge graph
+graphify-out/

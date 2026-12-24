@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Alice Nexus Edition — READ-ONLY discovery (ANE-01 prep), revision 2
+# Untitled Echo — READ-ONLY discovery (ANE-01 prep), revision 2
 #
 # Collects facts about the speaker and the existing YAPanel source so the
 # next milestone can be built on verified APIs instead of guesses.

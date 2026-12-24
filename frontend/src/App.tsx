@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { BrandMark } from "./components/Brand";
 import { Icon } from "./components/Icon";
 import { Dot, StageBadge, Switch } from "./components/ui";
 import { parseHash, ROUTES, routeById, type RouteDef, type RouteId } from "./lib/nav";
@@ -64,21 +65,11 @@ const GROUPS: { title: string; filter: (r: RouteDef) => boolean }[] = [
   { title: "Скоро", filter: (r) => r.stage === "placeholder" },
 ];
 
-function BrandMark() {
-  // Top view of the Station Mini 2: housing, lit LED ring, button.
-  return (
-    <svg className="brand__mark" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="1.5" />
-      <circle cx="12" cy="12" r="6.5" fill="none" stroke="currentColor" strokeWidth="2.4" />
-      <circle cx="12" cy="12" r="2" fill="currentColor" />
-    </svg>
-  );
-}
-
 export function App() {
   const [route, setRoute] = useState<RouteId>(() => parseHash(window.location.hash));
   const [demo, setDemoState] = useState<boolean>(readDemo);
   const [navOpen, setNavOpen] = useState(false);
+  const [terminalPrivacy, setTerminalPrivacy] = useState(true);
   const narrow = useMediaQuery(NARROW_QUERY);
   const { state, busy, refresh } = useStatus(demo);
 
@@ -98,7 +89,7 @@ export function App() {
 
   // Title + move focus to the page heading on navigation (not on first load).
   useEffect(() => {
-    document.title = `${routeById(route).title} · Alice Nexus`;
+    document.title = `${routeById(route).title} · Untitled Echo`;
     if (firstRender.current) {
       firstRender.current = false;
       return;
@@ -141,16 +132,20 @@ export function App() {
   };
 
   const status = state.kind === "ok" ? state.status : null;
-  const info = useLive("info", status?.mode === "live");
-  const hostname = info.value?.state === "ok" ? info.value.hostname : null;
+  const terminalRoute = route === "terminal";
+  const hideIdentifiers = demo || (terminalRoute && terminalPrivacy);
+  const info = useLive("info", !hideIdentifiers && status?.mode === "live");
+  const hostname = !hideIdentifiers && info.value?.state === "ok" ? info.value.hostname : null;
   const view = connectionView(state);
+  const host = !hideIdentifiers && !status?.synthetic ? status?.device.host : null;
+  const hint = hideIdentifiers ? undefined : view.hint;
   const def = routeById(route);
   const props: PageProps = { conn: state, status, demo, setDemo, refresh, busy, go };
   const drawerHidden = narrow && !navOpen;
   const mainHidden = narrow && navOpen;
 
   return (
-    <div className={`shell ${navOpen ? "shell--nav-open" : ""}`}>
+    <div className={`shell${navOpen ? " shell--nav-open" : ""}${terminalRoute ? " shell--terminal" : ""}`}>
       <a
         className="skip-link"
         href="#content"
@@ -171,11 +166,9 @@ export function App() {
         aria-modal={narrow && navOpen ? true : undefined}
       >
         <div className="brand">
-          <span className="brand__tile">
-            <BrandMark />
-          </span>
+          <BrandMark size={34} />
           <div>
-            <div className="brand__name">Alice Nexus</div>
+            <div className="brand__name">Untitled Echo</div>
             <div className="brand__sub">{hostname ?? "Пульт колонки"}</div>
           </div>
           <button ref={closeBtn} className="icon-btn sidebar__close" onClick={() => setNavOpen(false)} aria-label="Закрыть меню">
@@ -210,12 +203,12 @@ export function App() {
           <a className="device-card" href="#/connection">
             <Dot tone={view.tone} />
             <strong>{view.label}</strong>
-            <span>{status?.device.host && !status.synthetic ? status.device.host : view.hint}</span>
+            <span>{host ?? hint ?? (demo ? "Демо-данные" : "Идентификаторы скрыты")}</span>
           </a>
           <p className="sidebar__note">
             <Icon name="shield" size={13} />
             {status?.backend.read_only === false ? "Локальный доступ" : "Только чтение"}, без телеметрии
-            {status && `, v${status.backend.version}`}
+            {status && !hideIdentifiers && `, v${status.backend.version}`}
           </p>
         </div>
       </aside>
@@ -243,12 +236,12 @@ export function App() {
             <a
               className="conn"
               href="#/connection"
-              title={view.hint}
-              aria-label={`Подключение: ${view.label}. ${view.hint}`}
+              title={hint}
+              aria-label={hint ? `Подключение: ${view.label}. ${hint}` : `Подключение: ${view.label}`}
             >
               <Dot tone={view.tone} />
               <span className="conn__label">{view.label}</span>
-              {status?.device.host && !status.synthetic && <span className="conn__host">{status.device.host}</span>}
+              {host && <span className="conn__host">{host}</span>}
             </a>
             <span className="sr-only" role="status" aria-live="polite">
               {view.label}
@@ -272,7 +265,7 @@ export function App() {
           </div>
         )}
 
-        <main className="content" id="content" tabIndex={-1}>
+        <main className={terminalRoute ? "content content--terminal" : "content"} id="content" tabIndex={-1}>
           {route === "dashboard" && <Dashboard {...props} />}
           {route === "rgb" && <RgbStudio {...props} />}
           {route === "clock" && <ClockStudio {...props} />}
@@ -280,7 +273,15 @@ export function App() {
           {route === "presets" && <PresetsPage {...props} />}
           {route === "addons" && <AddonsPage {...props} />}
           {route === "monitor" && <MonitorPage {...props} />}
-          {route === "terminal" && <TerminalInfo {...props} />}
+          {terminalRoute && (
+            <TerminalInfo
+              key={demo || status?.synthetic ? "demo" : "live"}
+              conn={state}
+              demo={demo}
+              privacy={terminalPrivacy}
+              onPrivacyChange={setTerminalPrivacy}
+            />
+          )}
           {route === "connection" && <ConnectionPage {...props} />}
           {route === "roadmap" && <RoadmapPage {...props} />}
         </main>

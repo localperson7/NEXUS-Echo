@@ -14,6 +14,7 @@ rmSync(dist, { recursive: true, force: true });
 mkdirSync(join(dist, "assets"), { recursive: true });
 cpSync(join(root, "index.html"), join(dist, "index.html"));
 cpSync(join(root, "favicon.svg"), join(dist, "favicon.svg"));
+cpSync(join(root, "fonts"), join(dist, "fonts"), { recursive: true });
 
 /** @type {import('esbuild').BuildOptions} */
 const options = {

@@ -1,7 +1,9 @@
-# Alice Nexus Edition (ANE)
+# Untitled Echo
 
 Приватный локальный центр управления для рутованной **Яндекс Станции Мини 2 с часами**.
 Текущий этап — **ANE-05** (Clock Studio Live). По умолчанию панель работает в режиме чтения.
+
+Часть серии независимых инструментов **Untitled**. Раньше проект назывался Alice Nexus Edition, поэтому переменные `ANE_*`, имя файла `ane.local.conf` и номера этапов ANE остались прежними.
 
 > Только для частной разработки. Без публичных репозиториев, облака и телеметрии.
 
@@ -15,7 +17,7 @@
 | Демо-режим | Вымышленные данные, явно помеченные `[ДЕМО]` и `synthetic: true` |
 | RGB Studio | Локальный предпросмотр анимаций, без записи на колонку |
 | Clock Studio | Чтение настоящего дисплея колонки и сравнение с запрошенным; текст, яркость и возврат штатных часов — только с `ANE_CLOCK_WRITES=1` ([ANE-05](docs/ANE-05.md)) |
-| Терминал Алисы | Окно терминала в стиле fastfetch: блочный логотип Алисы слева, сведения с колонки справа; строки без данных скрыты |
+| Терминал Алисы | Интерактивная консоль чтения с логотипом Алисы, `alicefetch`, командами статуса, историей и режимом приватности |
 | Подключение | Адрес, порты, описание каждой проверки |
 | Дополнения и пресеты | Разделы для будущих возможностей |
 
@@ -27,8 +29,21 @@
 
 ## Быстрый старт (CachyOS, fish или bash)
 
-```fish
-cd ~/Projects/Alice-Nexus-Edition
+**1. Зависимости**
+
+```sh
+sudo pacman -Syu --needed git base-devel
+command -v cargo >/dev/null || sudo pacman -S --needed rust
+command -v npm >/dev/null || sudo pacman -S --needed nodejs npm
+```
+
+Rust и Node.js ставятся, только если их ещё нет: `rust` конфликтует с `rustup`, `nodejs` — с пакетами `nodejs-lts-*`. Если `cargo` отвечает `rustup could not choose a version of cargo to run`, выполните `rustup default stable`.
+
+**2. Запуск**
+
+```sh
+git clone https://github.com/localperson7/Untitled-Echo.git
+cd Untitled-Echo
 test -f ane.local.conf || cp ane.example.conf ane.local.conf
 # укажите IP колонки в ane.local.conf:  ANE_DEVICE_HOST=192.168.x.x
 ./scripts/dev.sh
@@ -45,7 +60,9 @@ test -f ane.local.conf || cp ane.example.conf ane.local.conf
 
 ### Ручной запуск
 
-```fish
+Из корня репозитория:
+
+```sh
 cd frontend; npm install; npm run build; cd ..
 cd backend; env ANE_CONFIG=../ane.local.conf cargo run --release
 ```
@@ -53,9 +70,9 @@ cd backend; env ANE_CONFIG=../ane.local.conf cargo run --release
 ## Тесты
 
 ```fish
-cd backend;  cargo test              # Rust, маршруты и интеграция
-cd frontend; npm test                # модули и компоненты React
-cd frontend; npm run typecheck       # строгий TypeScript (после npm install)
+cd backend; cargo test; cd ..                # Rust, маршруты и интеграция
+cd frontend; npm install; npm test           # модули и компоненты React
+npm run typecheck; cd ..                     # строгий TypeScript
 ```
 
 ## Разведка колонки (read-only)
@@ -79,7 +96,7 @@ bash scripts/probe-readonly.sh --host 192.168.x.x --yapanel ~/Projects/yapanel-w
 ## Структура
 
 ```
-Alice-Nexus-Edition/
+Untitled-Echo/
 ├── backend/            Rust: HTTP-сервер, проверки, API
 ├── frontend/           React 19 + TypeScript, сборка esbuild
 ├── scripts/            dev.sh, probe-readonly.sh

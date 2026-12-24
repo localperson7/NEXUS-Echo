@@ -2,7 +2,7 @@
 name = "ane-backend"
 version = "0.1.0"
 edition = "2021"
-description = "Alice Nexus Edition — local, read-only control-center backend (prototype ANE-00)"
+description = "Untitled Echo — local, read-only control-center backend (prototype ANE-00)"
 publish = false
 license = "UNLICENSED"
 

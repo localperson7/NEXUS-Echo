@@ -19,7 +19,7 @@ fn main() {
         }
     };
 
-    eprintln!("Alice Nexus Edition backend v{}", ane_backend::api::VERSION);
+    eprintln!("Untitled Echo backend v{}", ane_backend::api::VERSION);
     eprintln!("  UI/API:   http://{}/", config.bind);
     match &config_path {
         Some(p) => eprintln!("  config:   {}", p.display()),

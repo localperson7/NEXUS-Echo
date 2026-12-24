@@ -2,7 +2,7 @@
   "name": "ane-frontend",
   "version": "0.1.0",
   "private": true,
-  "description": "Alice Nexus Edition — local control center UI (prototype ANE-00)",
+  "description": "Untitled Echo — local control center UI (prototype ANE-00)",
   "type": "module",
   "license": "UNLICENSED",
   "scripts": {

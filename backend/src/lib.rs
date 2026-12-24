@@ -1,4 +1,4 @@
-//! Alice Nexus Edition — backend library (prototype ANE-00).
+//! Untitled Echo — backend library (prototype ANE-00).
 //!
 //! Device targets come from local config. Playback uses fixed, opt-in operations.
 
