@@ -69,7 +69,9 @@ cd backend; env ANE_CONFIG=../ane.local.conf cargo run --release
 
 ## Тесты
 
-```fish
+Из корня репозитория:
+
+```sh
 cd backend; cargo test; cd ..                # Rust, маршруты и интеграция
 cd frontend; npm install; npm test           # модули и компоненты React
 npm run typecheck; cd ..                     # строгий TypeScript
