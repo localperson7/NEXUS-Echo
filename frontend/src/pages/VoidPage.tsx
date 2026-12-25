@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { callVoid, gigabytes, sinkLabel, SUGGESTED_MODELS, type VoidSettings, type VoidStatus } from "../lib/void";
+import { Segmented } from "../components/ui";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : "Не получилось.");
 
@@ -27,6 +28,7 @@ export function VoidPage({ demo }: { demo: boolean }) {
   const [aloud, setAloud] = useState(true);
   const [thinking, setThinking] = useState(false);
   const [wanted, setWanted] = useState("");
+  const [switching, setSwitching] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -57,6 +59,21 @@ export function VoidPage({ demo }: { demo: boolean }) {
       setNote(done);
     } catch (e) {
       setNote(message(e));
+    }
+  }
+
+  async function station(on: boolean) {
+    setNote("");
+    setSwitching(true);
+    try {
+      const saved = await callVoid<VoidSettings>({ op: "station", on });
+      setDraft((d) => d && { ...d, station: saved.station, wake: saved.wake });
+      setStatus((s) => s && { ...s, settings: saved });
+      setNote(on ? "Теперь в колонке Void." : "Алиса возвращается, это около полуминуты.");
+    } catch (e) {
+      setNote(message(e));
+    } finally {
+      setSwitching(false);
     }
   }
 
@@ -101,6 +118,18 @@ export function VoidPage({ demo }: { demo: boolean }) {
 
   return (
     <div className="void-page">
+      <section className="panel void-talk" aria-labelledby="void-who">
+        <h2 id="void-who">Кто в колонке</h2>
+        <Segmented<string> wide label="Кто в колонке" value={status.settings.station ? "void" : "alice"}
+          onChange={(v) => { if (!switching) void station(v === "void"); }}
+          options={[{ value: "alice", label: "Алиса" }, { value: "void", label: "Войд" }]} />
+        <p className="field__help" role="status">
+          {switching ? "Переключаю…" : status.settings.station
+            ? `Void слушает микрофонами колонки и отвечает из неё. Позовите: ${called}. Кнопки и часы колонки сейчас не работают.`
+            : "Сейчас в колонке Алиса. Войд встаёт на её место, пока компьютер включён; удалять ничего не нужно."}
+        </p>
+      </section>
+
       <section className="panel void-talk" aria-labelledby="void-talk">
         <h2 id="void-talk">Спросить Void</h2>
         <div className="void-log" aria-live="polite">
@@ -126,7 +155,7 @@ export function VoidPage({ demo }: { demo: boolean }) {
 
       <section className="panel" aria-labelledby="void-call">
         <h2 id="void-call">Обращение</h2>
-        <p className="field__help">Сейчас Void отзывается на {called}. Слушает микрофон компьютера: микрофоны колонки заняты Алисой.</p>
+        <p className="field__help">Сейчас Void отзывается на {called}. {status.settings.station ? "Слушают микрофоны колонки." : "Пока в колонке Алиса, слушает микрофон компьютера."}</p>
         <Field label="Своё слово" value={draft.name} onChange={(name) => set({ name })} placeholder="например, Пятница" />
         <label className="void-field">
           <span>Где говорить</span>

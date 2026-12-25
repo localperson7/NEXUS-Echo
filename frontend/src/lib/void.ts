@@ -4,6 +4,7 @@ export interface VoidSettings {
   speak: boolean;
   sink: string;
   ring: string;
+  station: boolean;
   model: string;
   cloud: boolean;
   cloud_url: string;
@@ -20,10 +21,11 @@ export interface VoidStatus {
 
 export type VoidRequest =
   | { op: "status" }
-  | { op: "set"; values: Partial<Omit<VoidSettings, "key_set">> & { key?: string } }
+  | { op: "set"; values: Partial<Omit<VoidSettings, "key_set" | "station">> & { key?: string } }
   | { op: "ask"; text: string; aloud: boolean }
   | { op: "say"; text: string }
-  | { op: "pull"; model: string };
+  | { op: "pull"; model: string }
+  | { op: "station"; on: boolean };
 
 export async function callVoid<T>(body: VoidRequest, request = fetch): Promise<T> {
   let res: Response;

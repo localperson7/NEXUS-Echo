@@ -141,6 +141,16 @@ pub fn upload(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Looks at the ring and, when it is dark and free, lets the uploaded loop go.
+fn start_script() -> String {
+    format!(
+        "L={SYSFS}\nif [ -f {PID} ] && kill \"$(cat {PID})\" 2>/dev/null; then usleep 500000; fi\n{GUARD}\
+         for n in {names}; do read v < $L$n/brightness; [ \"$v\" = 0 ] || {{ echo ANE_RING_CHANGED; exit 0; }}; done\n\
+         setsid sh {FILE} >/dev/null 2>&1 </dev/null &\necho $! > {PID}\nusleep 500000\necho ANE_OK\n",
+        names = channel_names().join(" "),
+    )
+}
+
 fn stop_script() -> String {
     format!("if [ -f {PID} ] && kill \"$(cat {PID})\" 2>/dev/null; then usleep 500000; fi\nrm -f {PID}\necho ANE_OK\n")
 }
@@ -176,12 +186,7 @@ impl Rgb {
             (self.0.transport)(config, &piece).map_err(RgbError::Device)?;
         }
         // Also ends a loop left by an earlier run of the panel.
-        let start = format!(
-            "if [ -f {PID} ] && kill \"$(cat {PID})\" 2>/dev/null; then usleep 500000; fi\n{GUARD}\
-             for n in {names}; do read v < {SYSFS}$n/brightness; [ \"$v\" = 0 ] || {{ echo ANE_RING_CHANGED; exit 0; }}; done\n\
-             nohup sh {FILE} >/dev/null 2>&1 </dev/null &\necho $! > {PID}\necho ANE_OK\n",
-            names = channel_names().join(" "),
-        );
+        let start = start_script();
         self.forget_reading();
         let raw = (self.0.transport)(config, &start).map_err(RgbError::Device)?;
         self.forget_reading();
@@ -247,6 +252,14 @@ mod tests {
         let (cycle, delay) = frames(&timer);
         assert_eq!(cycle.len() as u64 * delay, 60_000_000);
         assert_eq!(cycle.last().unwrap().iter().filter(|c| **c != [0; 3]).count(), 1);
+    }
+
+    #[test]
+    fn the_start_names_the_leds_before_it_checks_them() {
+        let text = start_script();
+        assert!(text.find("L=").unwrap() < text.find("$L$n/trigger").unwrap());
+        let check = std::process::Command::new("sh").args(["-n", "-c", &text]).status().unwrap();
+        assert!(check.success());
     }
 
     #[test]

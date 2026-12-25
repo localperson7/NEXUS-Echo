@@ -17,7 +17,7 @@ use std::{
 
 const BODY_LIMIT: usize = 12_000;
 const REPLY_LIMIT: u64 = 200_000;
-const OPS: [&str; 5] = ["status", "set", "ask", "say", "pull"];
+const OPS: [&str; 6] = ["status", "set", "ask", "say", "pull", "station"];
 
 pub fn socket() -> PathBuf {
     if let Some(home) = std::env::var_os("NEXUS_HOME") {
