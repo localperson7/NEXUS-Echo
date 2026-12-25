@@ -86,3 +86,22 @@ test("fetchStatus uses GET only and maps failures to readable errors", async () 
   const garbage: typeof fetch = async () => new Response(JSON.stringify({ schema: 1 }), { status: 200 });
   await assert.rejects(fetchStatus({ fetchImpl: garbage }), /Некорректный ответ/);
 });
+
+test("cancelling a status poll prevents an already cancelled or late result from reaching the caller", async () => {
+  const controller = new AbortController();
+  let observed: AbortSignal | undefined;
+  let resolveRequest: (response: Response) => void = () => { throw new Error("request did not start"); };
+  const fetchImpl: typeof fetch = async (_url, request) => {
+    observed = request?.signal ?? undefined;
+    return new Promise((resolve) => { resolveRequest = resolve; });
+  };
+  const pending = fetchStatus({ signal: controller.signal, fetchImpl });
+  assert.ok(observed);
+  controller.abort();
+  assert.equal(observed.aborted, true);
+  resolveRequest(Response.json(payload()));
+  await assert.rejects(pending, { name: "AbortError" });
+
+  const unexpected: typeof fetch = async () => { throw new Error("unnecessary fetch"); };
+  await assert.rejects(fetchStatus({ signal: controller.signal, fetchImpl: unexpected }), { name: "AbortError" });
+});

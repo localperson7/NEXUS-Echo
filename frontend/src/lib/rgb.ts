@@ -149,7 +149,7 @@ export function ledLook(c: Rgb): { color: string; alpha: number } {
 
 export type Support = "confirmed" | "potential" | "unsupported" | "unknown";
 export const SUPPORT_LABEL: Record<Support, string> = {
-  confirmed: "Подтверждено",
+  confirmed: "Проверено на колонке",
   potential: "Возможно, не проверено",
   unsupported: "Не поддерживается",
   unknown: "Неизвестно",
@@ -181,8 +181,13 @@ export interface RgbOk {
   triggersFree: boolean;
   stockPatterns: number | null;
   writesEnabled: boolean;
+  presetOnly: boolean;
   restorePending: boolean;
   restoreError: string | null;
+  /** When ANE gives the ring back by itself; null when ANE holds nothing. */
+  expiresAt: number | null;
+  /** The durations the backend accepts, seconds. */
+  durations: number[];
   capabilities: RgbCap[];
 }
 
@@ -190,6 +195,7 @@ export interface RgbDown {
   state: "unconfigured" | "adb_unavailable" | "offline" | "unavailable" | "invalid_data";
   message: string;
   writesEnabled: boolean;
+  presetOnly: boolean;
   capabilities: RgbCap[];
 }
 
@@ -220,11 +226,12 @@ function rgbCaps(raw: unknown): RgbCap[] {
 export function parseRgb(raw: unknown): RgbData {
   const data = obj(raw);
   const writesEnabled = data.writes_enabled === true;
+  const presetOnly = !writesEnabled || (data.preset_only !== undefined && data.preset_only !== false);
   const capabilities = rgbCaps(data.capabilities);
   if (data.state !== "ok") {
     const state = DOWN.find((s) => s === data.state);
     if (!state) throw new Error("Бэкенд вернул неизвестное состояние подсветки.");
-    return { state, message: text(data.message) || "Подсветка недоступна.", writesEnabled, capabilities };
+    return { state, message: text(data.message) || "Подсветка недоступна.", writesEnabled, presetOnly, capabilities };
   }
   const ring = obj(data.ring);
   const kind = (["off", "solid", "mixed"] as const).find((k) => k === ring.kind);
@@ -240,7 +247,12 @@ export function parseRgb(raw: unknown): RgbData {
     triggersFree: data.triggers_free === true,
     stockPatterns: count(data.stock_patterns, 1000),
     writesEnabled,
+    presetOnly,
     restorePending: data.restore_pending === true,
+    expiresAt: typeof data.expires_at_ms === "number" && Number.isFinite(data.expires_at_ms) && data.expires_at_ms > 0 ? data.expires_at_ms : null,
+    durations: Array.isArray(data.durations)
+      ? data.durations.filter((d): d is number => typeof d === "number" && RING_DURATIONS.includes(d))
+      : [...RING_DURATIONS],
     restoreError: typeof data.restore_error === "string" && data.restore_error ? text(data.restore_error, 200) : null,
     capabilities,
   };
@@ -255,12 +267,23 @@ export function describeRing(r: RingState): string {
 
 /* ---------- requests ---------- */
 
+/** How long a colour stays before ANE gives the ring back, seconds. */
+export const RING_DURATIONS = [10, 60, 300, 900];
+
 export interface ShowRing {
   /** Six colours before brightness. */
   colors: Rgb[];
   /** 1..100 % of each channel. */
   percent: number;
+  /** Seconds until ANE gives the ring back; the backend's default (5 min) when left out. */
+  duration?: number;
 }
+
+export const VERIFIED_RING = {
+  colors: Array.from({ length: POSITIONS }, () => hexToRgb("#2f54ff")),
+  percent: 10,
+  duration: 10,
+} satisfies ShowRing;
 
 export function rgbQuery(r: ShowRing): string {
   if (r.colors.length !== POSITIONS) throw new Error("Нужно ровно шесть цветов — по числу позиций кольца.");
@@ -270,7 +293,8 @@ export function rgbQuery(r: ShowRing): string {
   if (!Number.isInteger(r.percent) || r.percent < 1 || r.percent > 100) throw new Error("Яркость должна быть от 1 до 100 %.");
   const hex = r.colors.map((c) => toHex(c).slice(1));
   const target = hex.every((h) => h === hex[0]) ? `color=${hex[0]}` : `leds=${hex.join(",")}`;
-  return `${target}&brightness=${r.percent}`;
+  if (r.duration !== undefined && !RING_DURATIONS.includes(r.duration)) throw new Error("Выберите 10 секунд, 1, 5 или 15 минут.");
+  return `${target}&brightness=${r.percent}${r.duration !== undefined ? `&duration=${r.duration}` : ""}`;
 }
 
 /** The PWM values the speaker should hold after `show` — what a read-back must match. */
@@ -316,12 +340,51 @@ export async function sendRgb(action: { show: ShowRing } | "restore", request = 
   }
 }
 
+export interface RgbPlan {
+  leds: Rgb[];
+  brightnessRaw: number;
+  writesEnabled: boolean;
+}
+
+/** Dry run: ask the backend which 18 PWM values a show would write. GET, no write header: never reaches the speaker. */
+export async function planRgb(r: ShowRing, request = fetch): Promise<RgbPlan> {
+  const path = `/api/rgb/plan?${rgbQuery(r)}`;
+  try {
+    const res = await request(path, { method: "GET", signal: AbortSignal.timeout(5_000) });
+    const body = obj(await res.json().catch(() => ({})));
+    if (res.status !== 200) {
+      throw new Error(typeof body.message === "string" && body.message ? body.message.slice(0, 200) : `Бэкенд ответил HTTP ${res.status}.`);
+    }
+    if (body.dry_run !== true || body.sent_to_device !== false) throw new Error("Бэкенд не подтвердил, что это проверка без записи.");
+    if (!Array.isArray(body.leds) || body.leds.length !== POSITIONS || !body.leds.every((l) => typeof l === "string" && isHex(l))) {
+      throw new Error("Бэкенд вернул неполный план кольца.");
+    }
+    const raw = body.brightness_raw;
+    return {
+      leds: (body.leds as string[]).map(hexToRgb),
+      brightnessRaw: typeof raw === "number" && raw >= 0 && raw <= 255 ? raw : 0,
+      writesEnabled: body.writes_enabled === true,
+    };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") throw new Error("Бэкенд не ответил за 5 с.");
+    if (error instanceof TypeError) throw new Error("Нет связи с локальным бэкендом ANE.");
+    throw error;
+  }
+}
+
+export function describeRgbPlan(p: RgbPlan): string {
+  const hex = p.leds.map(toHex);
+  const what = hex.every((h) => h === hex[0]) ? `все 6 позиций ${hex[0]}` : `6 позиций: ${hex.join(", ")}`;
+  return `Проверка без записи: ANE записал бы ${what}, максимум ШИМ ${p.brightnessRaw} из 255. На колонку ничего не отправлено.`;
+}
+
 /**
  * The capability matrix as found in ANE-06, shown when no speaker answers (demo, no address).
  * The live matrix from GET /api/rgb replaces it whenever the backend reads the ring.
  */
 export const DISCOVERED_CAPS: RgbCap[] = [
   ["read_state", "Чтение состояния кольца", "confirmed", "18 каналов sysfs (IS31FL3236, ШИМ 0–255) и их триггеры."],
+  ["blue_preset", "Синий #2f54ff · 10 % · 10 с", "confirmed", "Цвет и автоматический возврат проверены на колонке в ANE-RGB-03."],
   ["static_color", "Статичный цвет", "confirmed", "Физический тест ANE: #FF0000 при 10 % подтверждён чтением всех 18 каналов и глазами владельца."],
   ["brightness", "Яркость", "potential", "Программное масштабирование каждого канала 1–100 %. На колонке проверен только уровень 10 %."],
   ["individual_leds", "Отдельные светодиоды (6 позиций)", "potential", "У каждой позиции свои три канала. Порядок позиций на корпусе не проверен."],

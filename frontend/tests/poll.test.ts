@@ -97,3 +97,23 @@ test("a task that throws is logged and polling continues", async () => {
     mock.timers.reset();
   }
 });
+
+test("the poll interval can follow its subscribers (read before each wait)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let interval = 5000;
+  let runs = 0;
+  const poller = startPolling(async () => { runs += 1; }, () => interval);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(runs, 1);
+  interval = 15000;
+  t.mock.timers.tick(5000); // the wait was scheduled with 5 s before the change
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(runs, 2);
+  t.mock.timers.tick(5000);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(runs, 2, "now waits 15 s");
+  t.mock.timers.tick(10000);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(runs, 3);
+  poller.stop();
+});

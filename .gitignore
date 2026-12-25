@@ -24,3 +24,6 @@ frontend/dist/
 
 # Local knowledge graph
 graphify-out/
+||||||| 38e3bf7
+# Python bytecode (launcher)
+__pycache__/

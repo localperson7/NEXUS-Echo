@@ -22,7 +22,8 @@ export const INDICATORS: { id: IndicatorId; led: LedName; label: string; short: 
 /** Where the placement comes from — shown next to the controls, never as a confirmed fact. */
 export const PLACEMENT_SOURCE =
   "Имена светодиодов подтверждены чтением колонки. Расположение — по конфигурации Quasar и раскладке YAPanel " +
-  "(верхняя точка PLUS2, нижняя PLUS1); на колонке ANE его ещё не проверял.";
+  "(верхняя точка PLUS2, нижняя PLUS1); на колонке ANE его ещё не проверял. Физическое положение MINUS " +
+  "по-прежнему не подтверждено.";
 
 /** Backend wire format: flags by LED name. */
 export interface LedFlags {

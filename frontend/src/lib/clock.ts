@@ -36,7 +36,15 @@ export interface ClockCap {
   title: string;
   status: CapStatus;
   note: string;
+  /** ANE saw this work on the owner's speaker (physical test). Says nothing about whether it
+   *  is offered right now — that is `status` (a verified function can be locked). */
+  verified: boolean;
 }
+
+/** What exactly the physical test covered, where it covered less than the whole function. */
+export const VERIFIED_SCOPE: Record<string, string> = {
+  dim_time: "На колонке проверены изменение яркости (5 %) и ручной возврат. Автовозврат по таймеру, смена минуты и анимации Алисы не проверены.",
+};
 
 export interface ClockOk {
   state: "ok";
@@ -45,9 +53,16 @@ export interface ClockOk {
   /** "unknown": a write failed part-way and the real clock has not been confirmed back yet. */
   controller: "ane" | "quasar" | "unknown";
   light: number | null;
+  /** The light sensor Quasar's automatic brightness reads is switched on; null when unknown. */
+  lightSensorEnabled: boolean | null;
+  /** The display driver's own value → PWM mapping (`brightness_scale`), read-only; null when unknown. */
+  brightnessCurve: [number, number][] | null;
   quasar: QuasarClock | null;
   writesEnabled: boolean;
-  session: { text: string; holdUntil: number | null } | null;
+  showEnabled: boolean;
+  /** mode "dim": ANE re-lights Quasar's own time at another brightness. yielding: ANE is
+   *  letting an Alice animation play and takes the display back when the time returns. */
+  session: { text: string; holdUntil: number | null; mode: "text" | "dim"; yielding: boolean } | null;
   /** The backend still keeps the snapshot of the real clock: a restore is possible and not yet confirmed. */
   restorePending: boolean;
   /** Why the last restore did not confirm the real clock. */
@@ -60,6 +75,7 @@ export interface ClockDown {
   state: "unconfigured" | "adb_unavailable" | "offline" | "unavailable" | "invalid_data";
   message: string;
   writesEnabled: boolean;
+  showEnabled: boolean;
   capabilities: ClockCap[];
 }
 
@@ -82,7 +98,9 @@ function caps(raw: unknown): ClockCap[] {
   return raw.flatMap((item) => {
     const c = obj(item);
     const status = CAP_STATUSES.find((s) => s === c.status);
-    return status && typeof c.id === "string" ? [{ id: c.id, title: str(c.title, 80), status, note: str(c.note) }] : [];
+    return status && typeof c.id === "string"
+      ? [{ id: c.id, title: str(c.title, 80), status, note: str(c.note), verified: c.verified === true }]
+      : [];
   });
 }
 
@@ -105,16 +123,24 @@ function display(raw: unknown): ClockDisplay {
   };
 }
 
+function curve(raw: unknown): [number, number][] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return null;
+  const pairs = raw.map((p) => (Array.isArray(p) && p.length === 2 ? [num(p[0], 1023), num(p[1], 1023)] : [null, null]));
+  return pairs.every(([a, b]) => a !== null && b !== null) ? (pairs as [number, number][]) : null;
+}
+
 export function parseClock(raw: unknown): ClockData {
   const data = obj(raw);
   const writesEnabled = data.writes_enabled === true;
+  const showEnabled = writesEnabled && (data.show_enabled === true || data.show_enabled === undefined);
   const capabilities = caps(data.capabilities);
   if (data.state !== "ok") {
     const state = DOWN_STATES.find((s) => s === data.state);
     if (!state) throw new Error("Бэкенд вернул неизвестное состояние дисплея.");
-    return { state, message: str(data.message) || "Дисплей недоступен.", writesEnabled, capabilities };
+    return { state, message: str(data.message) || "Дисплей недоступен.", writesEnabled, showEnabled, capabilities };
   }
   const q = data.quasar && typeof data.quasar === "object" ? obj(data.quasar) : null;
+  const hw = data.hardware && typeof data.hardware === "object" && !Array.isArray(data.hardware) ? obj(data.hardware) : null;
   const s = data.session && typeof data.session === "object" ? obj(data.session) : null;
   return {
     state: "ok",
@@ -122,12 +148,18 @@ export function parseClock(raw: unknown): ClockData {
     display: display(data.display),
     controller: data.controller === "ane" ? "ane" : data.controller === "unknown" ? "unknown" : "quasar",
     light: num(data.light, 1e6),
+    lightSensorEnabled: hw ? bool(hw.light_sensor_enabled) : null,
+    brightnessCurve: hw ? curve(hw.brightness_curve) : null,
     quasar: q && {
       brightness: num(q.brightness, 1), clockEnabled: bool(q.clock_enabled),
       isClockOn: bool(q.is_clock_on), showDuringDnd: bool(q.show_during_dnd),
     },
     writesEnabled,
-    session: s && { text: str(s.text, 4), holdUntil: num(s.hold_until_ms, Number.MAX_SAFE_INTEGER) },
+    showEnabled,
+    session: s && {
+      text: str(s.text, 8), holdUntil: num(s.hold_until_ms, Number.MAX_SAFE_INTEGER),
+      mode: s.mode === "dim" ? "dim" : "text", yielding: s.yielding === true,
+    },
     restorePending: data.restore_pending === true,
     restoreError: typeof data.restore_error === "string" && data.restore_error ? str(data.restore_error, 200) : null,
     holds: Array.isArray(data.holds) ? data.holds.filter((h): h is number => typeof h === "number" && h >= 0 && h <= 3600) : [0],
@@ -197,6 +229,7 @@ export interface ShowRequest {
 
 export interface ClockResult {
   confirmed: boolean;
+  written: boolean;
   text: string | null;
   brightnessRaw: number;
   /** Indicators read back after the write; null from an older backend. */
@@ -213,8 +246,22 @@ export function showQuery(r: ShowRequest): string {
   return `text=${text}&${flags}&brightness=${r.percent}&hold=${r.hold}`;
 }
 
-export async function sendClock(action: { show: ShowRequest } | "restore", request = fetch): Promise<ClockResult> {
-  const path = action === "restore" ? "/api/clock/restore" : `/api/clock/show?${showQuery(action.show)}`;
+/** Quasar's own time at another brightness for a bounded time: 1..100 % and one of the holds. */
+export interface DimRequest {
+  percent: number;
+  hold: number;
+}
+
+export function dimQuery(r: DimRequest): string {
+  if (!Number.isInteger(r.percent) || r.percent < 1 || r.percent > 100) throw new Error("Яркость должна быть от 1 до 100 %.");
+  if (![60, 300, 900].includes(r.hold)) throw new Error("Яркость времени меняется только на 1, 5 или 15 минут.");
+  return `brightness=${r.percent}&hold=${r.hold}`;
+}
+
+export async function sendClock(action: { show: ShowRequest } | { dim: DimRequest } | "restore", request = fetch): Promise<ClockResult> {
+  const path = action === "restore" ? "/api/clock/restore"
+    : "dim" in action ? `/api/clock/dim?${dimQuery(action.dim)}`
+    : `/api/clock/show?${showQuery(action.show)}`;
   try {
     const res = await request(path, { method: "POST", headers: { "X-ANE-Action": "clock" }, signal: AbortSignal.timeout(10_000) });
     const body = obj(await res.json().catch(() => ({})));
@@ -225,6 +272,7 @@ export async function sendClock(action: { show: ShowRequest } | "restore", reque
     if (typeof body.confirmed !== "boolean") throw new Error("Бэкенд не сообщил, подтвердила ли колонка запись.");
     return {
       confirmed: body.confirmed,
+      written: body.written !== false,
       text: typeof body.text === "string" ? body.text : null,
       brightnessRaw: num(body.brightness_raw, 255) ?? 0,
       indicators: ["plus1", "plus2", "minus", "degree"].every((k) => typeof body[k] === "boolean")
@@ -238,4 +286,43 @@ export async function sendClock(action: { show: ShowRequest } | "restore", reque
     if (error instanceof TypeError) throw new Error("Нет связи с локальным бэкендом ANE.");
     throw error;
   }
+}
+
+export interface ClockPlan {
+  text: string | null;
+  brightnessRaw: number;
+  brightnessMax: number;
+  /** How many of the 32 LEDs the frame lights. */
+  lit: number;
+  writesEnabled: boolean;
+}
+
+/** Dry run: ask the backend which frame a show would write. GET, no write header: it never reaches the speaker. */
+export async function planClock(r: ShowRequest, request = fetch): Promise<ClockPlan> {
+  const path = `/api/clock/plan?${showQuery(r)}`;
+  try {
+    const res = await request(path, { method: "GET", signal: AbortSignal.timeout(5_000) });
+    const body = obj(await res.json().catch(() => ({})));
+    if (res.status !== 200) {
+      throw new Error(typeof body.message === "string" && body.message ? body.message.slice(0, 200) : `Бэкенд ответил HTTP ${res.status}.`);
+    }
+    if (body.dry_run !== true || body.sent_to_device !== false) throw new Error("Бэкенд не подтвердил, что это проверка без записи.");
+    const max = num(body.brightness_max, 255) || 170;
+    return {
+      text: typeof body.text === "string" ? body.text.slice(0, 4) : null,
+      brightnessRaw: num(body.brightness_raw, max) ?? 0,
+      brightnessMax: max,
+      lit: num(body.lit, 32) ?? 0,
+      writesEnabled: body.writes_enabled === true,
+    };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") throw new Error("Бэкенд не ответил за 5 с.");
+    if (error instanceof TypeError) throw new Error("Нет связи с локальным бэкендом ANE.");
+    throw error;
+  }
+}
+
+export function describePlan(p: ClockPlan): string {
+  const shown = p.text === null ? "нераспознанный рисунок" : `«${p.text.trim() || " "}»`;
+  return `Проверка без записи: ANE записал бы ${shown} — ${p.lit} из 32 светодиодов, яркость ${p.brightnessRaw} из ${p.brightnessMax}. На колонку ничего не отправлено.`;
 }

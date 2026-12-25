@@ -160,3 +160,18 @@ test("disabled-by-default controls explain how the owner enables them", () => {
   for (const button of buttons) assert.match(button, /disabled=""/);
   assert.match(html, /<input[^>]*disabled=""/);
 });
+
+test("a channel forgets its readings when its last active user leaves", async (t) => {
+  const { subscribe, peekLive, isPolled } = await import("../src/lib/useLive");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ state: "ok", cpu_percent: 5, ram_total_bytes: 1, ram_used_bytes: 1 }));
+  const passive = subscribe("metrics", () => {}, false);
+  assert.equal(isPolled("metrics"), false, "a passive watcher never starts polling");
+  const stop = subscribe("metrics", () => {});
+  assert.equal(isPolled("metrics"), true);
+  for (let i = 0; i < 20 && !peekLive("metrics").value; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(peekLive("metrics").value?.state, "ok");
+  stop();
+  assert.equal(isPolled("metrics"), false);
+  assert.equal(peekLive("metrics").value, null, "the next visit starts from 'waiting', not from an old reading");
+  passive();
+});

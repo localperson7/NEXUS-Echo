@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Icon, type IconId } from "./Icon";
 import { freshnessLabel, readingAge, type Freshness } from "../lib/freshness";
 import { history } from "../lib/history";
 import { bytesParts, formatBytes, percentOf, usageTone, type Info, type Metrics } from "../lib/live";
@@ -10,8 +11,9 @@ const oneDecimal = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 /** Big-number device vitals with session sparklines, shared by the dashboard and the monitor. */
 
 function Vital({
-  label, value, unit, detail, tone, spark, stale,
+  icon, label, value, unit, detail, tone, spark, stale,
 }: {
+  icon: IconId;
   stale: Freshness["kind"] | null;
   label: string;
   value: string | null;
@@ -23,7 +25,10 @@ function Vital({
   return (
     <div className={`vital glass${tone && tone !== "ok" ? ` vital--${tone}` : ""}`}>
       <dt className="vital__label">
-        {label}
+        <span className="vital__title">
+          <Icon name={icon} size={14} className="vital__icon" />
+          <span>{label}</span>
+        </span>
         {stale && value !== null && (
           <span className={`stale-tag${stale === "offline" ? " stale-tag--offline" : ""}`}>
             {stale === "offline" ? "нет связи" : "устарело"}
@@ -71,19 +76,19 @@ export function Vitals({ metrics, info, note, fresh = null }: {
   return (
     <section aria-label="Показатели колонки" data-freshness={fresh?.kind ?? undefined}>
       <dl className={`vitals${stale ? ` vitals--${stale}` : ""}`}>
-        <Vital stale={stale} label="Процессор" value={m?.cpu_percent == null ? null : whole.format(m.cpu_percent)} unit="%"
+        <Vital icon="cpu" stale={stale} label="Процессор" value={m?.cpu_percent == null ? null : whole.format(m.cpu_percent)} unit="%"
           detail={m && m.cpu_percent === null ? "нужен второй замер" : cpuNote || null}
           tone={m?.cpu_percent == null ? undefined : usageTone(m.cpu_percent)}
           spark={<Sparkline points={history("cpu")} max={100} label="Загрузка процессора за сеанс" />} />
-        <Vital stale={stale} label="Память" value={m?.ram_used_bytes == null ? null : whole.format(m.ram_used_bytes / 1024 ** 2)}
+        <Vital icon="memory" stale={stale} label="Память" value={m?.ram_used_bytes == null ? null : whole.format(m.ram_used_bytes / 1024 ** 2)}
           unit={m?.ram_total_bytes ? `из ${whole.format(m.ram_total_bytes / 1024 ** 2)} МиБ` : "МиБ"}
           detail={ram === null ? null : `занято ${whole.format(ram)}%`}
           tone={ram === null ? undefined : usageTone(ram)}
           spark={<Sparkline points={history("ram")} max={100} label="Занятая память за сеанс" />} />
-        <Vital stale={stale} label="Температура" value={m?.temperature_c == null ? null : whole.format(m.temperature_c)} unit="°C"
+        <Vital icon="thermometer" stale={stale} label="Температура" value={m?.temperature_c == null ? null : whole.format(m.temperature_c)} unit="°C"
           detail={m?.temperature_sensor ? `датчик ${m.temperature_sensor}` : m ? "датчик не найден" : null}
           spark={<Sparkline points={history("temp")} min={20} max={90} label="Температура за сеанс" />} />
-        <Vital stale={stale} label="Свободно на /data"
+        <Vital icon="hard-drive" stale={stale} label="Свободно на /data"
           value={m?.storage_available_bytes == null ? null : bytesParts(m.storage_available_bytes)[0]}
           unit={m?.storage_available_bytes == null ? undefined : bytesParts(m.storage_available_bytes)[1]}
           detail={storage === null || m?.storage_total_bytes == null ? null

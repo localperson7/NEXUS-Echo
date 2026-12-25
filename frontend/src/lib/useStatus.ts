@@ -1,47 +1,68 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { fetchStatus } from "./api";
 import type { ConnectionState, StatusPayload } from "./types";
 
 const POLL_MS = 15_000;
+const LOADING: ConnectionState = { kind: "loading" };
 
-export function useStatus(demo: boolean) {
-  const [state, setState] = useState<ConnectionState>({ kind: "loading" });
+export function useStatus(demo: boolean, enabled = true) {
+  const [state, setState] = useState<ConnectionState>(LOADING);
   const [busy, setBusy] = useState(false);
   const lastGood = useRef<StatusPayload | null>(null);
-  const seq = useRef(0);
+  const refresh = useRef<(() => void) | null>(null);
 
-  const load = useCallback(
-    async (refresh = false) => {
-      const my = ++seq.current;
+  useLayoutEffect(() => {
+    setState(LOADING);
+    if (!enabled) {
+      setBusy(false);
+      return;
+    }
+    let request: AbortController | undefined;
+    async function load(refresh = false) {
+      request?.abort();
+      request = new AbortController();
+      const { signal } = request;
       setBusy(true);
       try {
-        const status = await fetchStatus({ demo, refresh });
-        if (my !== seq.current) return;
+        const status = await fetchStatus({ demo, refresh, signal });
+        if (signal.aborted) return;
         // Never keep a demo payload as "last known good" real data.
         if (!status.synthetic) lastGood.current = status;
         setState({ kind: "ok", status });
       } catch (e) {
-        if (my !== seq.current) return;
+        if (signal.aborted) return;
         setState({
           kind: "backend-error",
           message: e instanceof Error ? e.message : String(e),
           lastGood: lastGood.current,
         });
       } finally {
-        if (my === seq.current) setBusy(false);
+        if (!signal.aborted) setBusy(false);
       }
-    },
-    [demo],
-  );
-
-  useEffect(() => {
-    setState({ kind: "loading" });
+    }
+    refresh.current = () => void load(true);
     void load();
-    const id = window.setInterval(() => {
+    const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
     }, POLL_MS);
-    return () => window.clearInterval(id);
-  }, [load]);
+    // Back from a hidden tab: check at once instead of showing an old probe for up to 15 s.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      refresh.current = null;
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+      request?.abort();
+    };
+  }, [demo, enabled]);
 
-  return { state, busy, refresh: () => load(true) };
+  return {
+    state: enabled ? state : LOADING,
+    busy: enabled && busy,
+    refresh() {
+      if (enabled) refresh.current?.();
+    },
+  };
 }

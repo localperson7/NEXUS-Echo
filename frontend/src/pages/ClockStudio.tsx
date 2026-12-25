@@ -1,15 +1,16 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { PageProps } from "../App";
+import { DryRunButton } from "../components/DryRun";
 import { Icon } from "../components/Icon";
 import { Station } from "../components/Station";
 import { Badge, CapBadge, Dot, RangeField, Segmented, Switch } from "../components/ui";
 import {
-  deviceFace, deviceIndicators, describeDevice, percentOfMax, rawFor, sendClock, toPercent, validText,
-  type ClockData, type ClockOk,
+  VERIFIED_SCOPE, describePlan, deviceFace, deviceIndicators, describeDevice, percentOfMax, planClock, rawFor, sendClock, toPercent, validText,
+  type ClockCap, type ClockData, type ClockOk,
 } from "../lib/clock";
 import { MODES, modeInfo, TEMP_MAX, TEMP_MIN, timerLeft, validTemp, type DisplayMode } from "../lib/clockModes";
 import {
-  BODY_COLORS, describePreview, displayFrame, modeFrame, setDisplay, useDisplay, type BodyColor, type DisplaySettings, type PreviewFrame,
+  BODY_COLORS, blinksColon, describePreview, displayFrame, modeFrame, setDisplay, setPreviewIndicator, useDisplay, type BodyColor, type DisplaySettings, type PreviewFrame,
 } from "../lib/display";
 import { describeIndicators, INDICATORS, PLACEMENT_SOURCE, sameIndicators } from "../lib/indicators";
 import { glyph, SEGMENTS, SUPPORTED_CHARS, isSupported, toCells } from "../lib/segments";
@@ -72,6 +73,12 @@ const hhmm = (ms: number) => new Date(ms).toLocaleTimeString("ru-RU", { hour: "2
 export function compare(s: DisplaySettings, c: ClockOk, now = new Date()): { match: boolean | null; why: string } {
   const d = c.display;
   if (s.mode === "time") {
+    if (c.controller === "ane" && d.kind === "time" && c.session?.mode !== "text") {
+      const wantRaw = rawFor(toPercent(s.brightness), d.brightnessMax);
+      return d.brightnessRaw === wantRaw
+        ? { match: true, why: "Колонка подтвердила штатное время Quasar с выбранной яркостью." }
+        : { match: false, why: `Время совпадает, яркость другая: на колонке ${d.brightnessRaw} из ${d.brightnessMax}, выбрано ${wantRaw} из ${d.brightnessMax}.` };
+    }
     return c.controller === "quasar" && d.kind === "time"
       ? { match: true, why: "Колонка показывает штатные часы Quasar." }
       : { match: false, why: "На колонке не часы Quasar. Верните штатные часы, чтобы совпало." };
@@ -155,8 +162,12 @@ export function DeviceNow({ state, fresh, live, demo, settings }: {
                 <dt>Кто рисует</dt>
                 <dd>
                   {reading.controller === "ane"
-                    ? <>ANE{reading.session?.holdUntil ? `, удержание до ${hhmm(reading.session.holdUntil)}` : ", до смены минуты"}</>
-                    : WHO[reading.controller]}
+                    ? <>ANE{reading.session?.mode === "dim" ? " (время Quasar, своя яркость)" : ""}
+                        {reading.session?.holdUntil ? `, удержание до ${hhmm(reading.session.holdUntil)}` : ", до смены минуты"}</>
+                    : reading.session?.yielding
+                      ? <>Quasar — ANE уступил Алисе и вернёт свой кадр, когда снова появится время
+                          {reading.session.holdUntil ? ` (до ${hhmm(reading.session.holdUntil)})` : ""}</>
+                      : WHO[reading.controller]}
                 </dd>
               </div>
               {q && (
@@ -169,10 +180,18 @@ export function DeviceNow({ state, fresh, live, demo, settings }: {
                   </dd>
                 </div>
               )}
-              {reading.light !== null && (
+              {(reading.light !== null || reading.lightSensorEnabled !== null) && (
                 <div>
                   <dt>Датчик света</dt>
-                  <dd>{reading.light.toLocaleString("ru-RU", { maximumFractionDigits: 2 })}</dd>
+                  <dd>
+                    {reading.light !== null && reading.light.toLocaleString("ru-RU", { maximumFractionDigits: 2 })}
+                    {reading.lightSensorEnabled !== null && (
+                      <span className="subtle">
+                        {reading.light !== null && " · "}
+                        {reading.lightSensorEnabled ? "включён; автояркостью управляет Quasar" : "выключен"}
+                      </span>
+                    )}
+                  </dd>
                 </div>
               )}
             </dl>
@@ -205,20 +224,37 @@ export function DeviceNow({ state, fresh, live, demo, settings }: {
       {caps.length > 0 && (
         <details className="devcaps">
           <summary>Возможности дисплея ({caps.filter((c) => c.status === "available").length} из {caps.length})</summary>
-          <ul className="caps">
-            {caps.map((c) => (
-              <li key={c.id} className="caps__item">
-                <div>
-                  <div className="caps__title">{c.title}</div>
-                  <div className="caps__note">{c.note}</div>
-                </div>
-                <CapBadge status={c.status} />
-              </li>
-            ))}
-          </ul>
+          <ClockCaps caps={caps} />
         </details>
       )}
     </section>
+  );
+}
+
+/** The display's capability list. "Проверено на колонке" (verified) is shown next to the title
+ *  whatever the write flag says; whether the function is offered now stays the status badge. */
+export function ClockCaps({ caps }: { caps: ClockCap[] }) {
+  return (
+    <ul className="caps">
+      {caps.map((c) => (
+        <li key={c.id} className="caps__item">
+          <div>
+            <div className="caps__title">
+              {c.title}
+              {c.verified && (
+                <span className="caps__verified">
+                  <Icon name="check" size={11} />
+                  Проверено на колонке
+                </span>
+              )}
+            </div>
+            <div className="caps__note">{c.note}</div>
+            {c.verified && VERIFIED_SCOPE[c.id] && <div className="caps__note caps__scope">{VERIFIED_SCOPE[c.id]}</div>}
+          </div>
+          <CapBadge status={c.status} />
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -230,32 +266,49 @@ export function DeviceActions({ clock, current, settings, refresh, live }: {
   clock: ClockData | null; current: boolean; settings: DisplaySettings; refresh: () => void; live: boolean;
 }) {
   const [hold, setHold] = useState(300);
-  const [pending, setPending] = useState<"once" | "hold" | "restore" | null>(null);
+  const [pending, setPending] = useState<"once" | "hold" | "dim" | "restore" | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const ids = useId();
   const ok = clock?.state === "ok" ? clock : null;
   const enabled = !!clock?.writesEnabled;
+  const showEnabled = !!clock?.showEnabled;
+  const dimHold = showEnabled ? hold : 60;
   const info = modeInfo(settings.mode);
   const frame = modeFrame(settings, new Date());
   const frameOk = info.device === "ane" && validText(frame.text);
-  const canShow = !!ok && current && frameOk && pending === null;
+  const canShow = showEnabled && !!ok && current && frameOk && pending === null;
+  // Quasar's own time at the chosen brightness: only while the speaker shows the time right now.
+  const canDim = !!ok && current && info.device === "quasar" && ok.display.kind === "time" && pending === null;
   // Restore is the recovery path: offered while the backend keeps the snapshot, even on an older reading.
   const canRestore = !!ok && (ok.controller !== "quasar" || ok.session !== null || ok.restorePending) && pending === null;
 
-  async function run(kind: "once" | "hold" | "restore") {
+  // The same request a show would send, checked by the backend without touching the speaker.
+  const dryRun = frameOk
+    ? () => {
+        const f = modeFrame(settings, new Date());
+        return planClock({ text: f.text, indicators: f.indicators, percent: toPercent(settings.brightness), hold: 0 }).then(describePlan);
+      }
+    : null;
+
+  async function run(kind: "once" | "hold" | "dim" | "restore") {
     setPending(kind);
     setFeedback(null);
     try {
       const f = modeFrame(settings, new Date()); // the frame at the moment of the click (a date may have changed)
       const percent = toPercent(settings.brightness);
       const r = await sendClock(kind === "restore" ? "restore"
+        : kind === "dim" ? { dim: { percent, hold: dimHold } }
         : { show: { text: f.text, indicators: f.indicators, percent, hold: kind === "hold" ? hold : 0 } });
       const extras = r.indicators ? describeIndicators(r.indicators) : "";
       const shown = `${r.text ? `«${r.text.trim() || " "}»` : "нераспознанный рисунок"}${extras ? ` + ${extras}` : ""}`;
-      setFeedback(r.confirmed
+      setFeedback(r.confirmed && kind === "restore" && !r.written
+        ? { tone: "ok", text: "Управление уже у Quasar. Дополнительной записи не было." }
+        : r.confirmed
         ? { tone: "ok", text: kind === "restore"
             ? `Колонка подтвердила: штатные часы ${r.text ? `${r.text.slice(0, 2).trimStart()}:${r.text.slice(2)}` : ""}, яркость ${r.brightnessRaw}. Дальше их ведёт Quasar.`
-            : `Колонка подтвердила: ${shown}, яркость ${r.brightnessRaw} из 170${kind === "hold" ? `, удержание ${HOLD_LABEL[hold]}` : ""}.` }
+            : kind === "dim"
+              ? `Колонка подтвердила яркость ${r.brightnessRaw} из 170. Штатную яркость можно вернуть кнопкой ниже.`
+              : `Колонка подтвердила: ${shown}, яркость ${r.brightnessRaw} из 170${kind === "hold" ? `, удержание ${HOLD_LABEL[hold]}` : ""}.` }
         : { tone: "warn", text: `Запись отправлена, но чтение показало ${shown}. Возможно, Quasar перерисовал часы — проверьте блок «Колонка сейчас».` });
     } catch (error) {
       setFeedback({ tone: "bad", text: error instanceof Error ? error.message : "Не удалось выполнить операцию." });
@@ -272,26 +325,64 @@ export function DeviceActions({ clock, current, settings, refresh, live }: {
     return (
       <div className="write-lock">
         <div className="row">
-          <span className="subtle small">Запись на колонку</span>
+          <Badge tone="ok">Проверено на колонке</Badge>
           <CapBadge status="locked" />
         </div>
         <p className="write-lock__reason" id={`${ids}-lock`}>
           <Icon name="lock" size={14} />
           <span>
-            Интерфейс найден и проверен чтением. Запись включает владелец: <code>ANE_CLOCK_WRITES=1</code> в{" "}
-            <code>ane.local.conf</code> и перезапуск бэкенда. До этого ANE только читает дисплей.
+            Владелец разрешает временную яркость штатного времени через <code>CLOCK_DIM=1</code> в{" "}
+            <code>launcher.conf</code>. Разрешение применяется после перезапуска ANE.
           </span>
         </p>
-        <button className="btn" disabled aria-describedby={`${ids}-lock`}>Показать один раз</button>
+        <button className="btn" disabled aria-describedby={`${ids}-lock`}>Изменить яркость штатного времени</button>
+        {dryRun
+          ? <DryRunButton run={dryRun} />
+          : <p className="field__help">{info.device === "quasar" ? "Этот режим рисует Quasar — ANE в него не пишет." : "Этот режим — только предпросмотр."}</p>}
       </div>
     );
   }
+  const holdPicker = (
+    <Segmented<string>
+      wide
+      label="Сколько держать"
+      value={String(hold)}
+      onChange={(v) => setHold(Number(v))}
+      options={(ok?.holds ?? [60, 300, 900]).filter((h) => h > 0).map((h) => ({ value: String(h), label: HOLD_LABEL[h] ?? `${h} с` }))}
+    />
+  );
   return (
     <div className="devact">
-      {info.device !== "ane" ? (
-        <p className="field__help">
-          {info.device === "quasar" ? "Время на колонке рисует Quasar — здесь доступен только возврат штатных часов." : info.note}
-        </p>
+      {info.device === "quasar" ? (
+        <>
+          <div className="row">
+            <Badge tone="ok">Проверено на колонке</Badge>
+            <CapBadge status="available" />
+          </div>
+          {!current && ok && <p className="field__help">Яркость времени станет доступна после свежего чтения дисплея.</p>}
+          {current && ok && ok.display.kind !== "time" && (
+            <p className="field__help">Сейчас на дисплее не время (возможно, анимация Алисы) — подождите, пока Quasar снова покажет часы.</p>
+          )}
+          <button className="btn btn--primary" onClick={() => void run("dim")} disabled={!canDim} aria-busy={pending === "dim"}
+            aria-describedby={`${ids}-dim`}>
+            <Icon name="sliders" size={15} className={pending === "dim" ? "spin" : ""} />
+            {pending === "dim" ? "Отправляю…" : `Яркость времени ${toPercent(settings.brightness)}% ${showEnabled ? `на ${HOLD_LABEL[hold]}` : "до 1 мин"}`}
+          </button>
+          {showEnabled && holdPicker}
+          <p className="field__help" id={`${ids}-dim`}>
+            ANE один раз меняет яркость тех сегментов, на которых Quasar показывает время.
+            {showEnabled ? " С удержанием яркость применяется и к новому штатному кадру." :
+              " Для ручного возврата нажмите «Вернуть штатные часы». При перерисовке дисплей переходит к Quasar; предельное время — 1 минута."}
+          </p>
+        </>
+      ) : !showEnabled ? (
+        <>
+          <CapBadge status="locked" />
+          <p className="field__help">В этом режиме доступен предпросмотр. Чтобы изменить яркость штатных часов, откройте режим «Время».</p>
+          {dryRun && <DryRunButton run={dryRun} />}
+        </>
+      ) : info.device !== "ane" ? (
+        <p className="field__help">{info.note}</p>
       ) : (
         <>
           {!current && ok && <p className="field__help">Показ станет доступен после свежего чтения дисплея: последнее чтение устарело.</p>}
@@ -306,16 +397,12 @@ export function DeviceActions({ clock, current, settings, refresh, live }: {
               {pending === "hold" ? "Отправляю…" : `Временно, ${HOLD_LABEL[hold]}`}
             </button>
           </div>
-          <Segmented<string>
-            wide
-            label="Сколько держать кадр при показе «Временно»"
-            value={String(hold)}
-            onChange={(v) => setHold(Number(v))}
-            options={(ok?.holds ?? [60, 300, 900]).filter((h) => h > 0).map((h) => ({ value: String(h), label: HOLD_LABEL[h] ?? `${h} с` }))}
-          />
+          {holdPicker}
+          {dryRun && <DryRunButton run={dryRun} />}
           <p className="field__help" id={`${ids}-hold`}>
-            «Один раз» — до смены минуты, потом Quasar вернёт время. «Временно» — ANE раз в секунду возвращает кадр и сам
-            вернёт часы по истечении. Постоянного показа нет: проверенного безопасного механизма для него не существует.
+            «Один раз» — до смены минуты, потом Quasar вернёт время. «Временно» — ANE раз в секунду проверяет дисплей,
+            возвращает кадр после смены минуты, уступает анимациям Алисы и сам вернёт часы по истечении. Пустой текст
+            гасит дисплей на это время. Постоянного показа нет: проверенного безопасного механизма для него не существует.
           </p>
         </>
       )}
@@ -372,30 +459,34 @@ function ModeTabs({ value, onChange, id }: { value: DisplayMode; onChange: (m: D
 
 export function IndicatorChecks({ settings, frame }: { settings: DisplaySettings; frame: PreviewFrame }) {
   const id = useId();
-  const own = settings.mode === "text";
+  const blink = blinksColon(settings);
   return (
     <fieldset className="indicators" aria-describedby={`${id}-help`}>
-      <legend className="indicators__legend">Индикаторы</legend>
+      <legend className="indicators__legend">Индикаторы предпросмотра</legend>
       <div className="indicators__grid">
-        {INDICATORS.map((ind) => (
-          <label key={ind.id} className={`indicator${frame[ind.id] ? " is-on" : ""}${own ? "" : " is-fixed"}`}>
-            <input type="checkbox" checked={frame[ind.id]} disabled={!own}
-              onChange={(e) => setDisplay({ indicators: { ...settings.indicators, [ind.id]: e.target.checked } })} />
-            <svg className="indicator__glyph" viewBox="0 0 24 24" aria-hidden="true">
-              {ind.id === "upper" && <><circle cx="12" cy="7" r="3" className="ig-on" /><circle cx="12" cy="17" r="3" className="ig-off" /></>}
-              {ind.id === "lower" && <><circle cx="12" cy="7" r="3" className="ig-off" /><circle cx="12" cy="17" r="3" className="ig-on" /></>}
-              {ind.id === "minus" && <rect x="5" y="10.5" width="14" height="3" rx="1.5" className="ig-on" />}
-              {ind.id === "degree" && <circle cx="12" cy="12" r="5" className="ig-ring" />}
-            </svg>
-            <span className="indicator__text">
-              <span className="indicator__label">{ind.label}</span>
-              <span className="indicator__led">{ind.led}</span>
-            </span>
-          </label>
-        ))}
+        {INDICATORS.map((ind) => {
+          const automatic = blink && (ind.id === "upper" || ind.id === "lower");
+          return (
+            <label key={ind.id} className={`indicator${frame[ind.id] ? " is-on" : ""}${automatic ? " is-fixed" : ""}`}>
+              <input type="checkbox" checked={frame[ind.id]} disabled={automatic}
+                onChange={(e) => setPreviewIndicator(ind.id, e.target.checked)} />
+              <svg className="indicator__glyph" viewBox="0 0 24 24" aria-hidden="true">
+                {ind.id === "upper" && <><circle cx="12" cy="7" r="3" className="ig-on" /><circle cx="12" cy="17" r="3" className="ig-off" /></>}
+                {ind.id === "lower" && <><circle cx="12" cy="7" r="3" className="ig-off" /><circle cx="12" cy="17" r="3" className="ig-on" /></>}
+                {ind.id === "minus" && <rect x="5" y="10.5" width="14" height="3" rx="1.5" className="ig-on" />}
+                {ind.id === "degree" && <circle cx="12" cy="12" r="5" className="ig-ring" />}
+              </svg>
+              <span className="indicator__text">
+                <span className="indicator__label">{ind.label}</span>
+                <span className="indicator__led">{ind.led}</span>
+              </span>
+            </label>
+          );
+        })}
       </div>
       <p className="field__help" id={`${id}-help`}>
-        {own ? "Любая комбинация вместе с текстом. " : "В этом режиме индикаторы задаёт формат — свои можно включить в режиме «Текст». "}
+        {blink ? "Мигание управляет обеими точками. Выключите его, чтобы вернуть сохранённые настройки точек. "
+          : "Ручные настройки применяются во всех режимах. "}
         {PLACEMENT_SOURCE}
       </p>
     </fieldset>
@@ -433,7 +524,7 @@ function TimerControls({ settings, now }: { settings: DisplaySettings; now: numb
   );
 }
 
-function ModeFields({ settings, now, socTemp }: { settings: DisplaySettings; now: number; socTemp: number | null }) {
+export function ModeFields({ settings, now, socTemp }: { settings: DisplaySettings; now: number; socTemp: number | null }) {
   const id = useId();
   const unsupported = Array.from(settings.text).filter((c) => !isSupported(c));
   switch (settings.mode) {
@@ -469,8 +560,14 @@ function ModeFields({ settings, now, socTemp }: { settings: DisplaySettings; now
             onChange={(v) => setDisplay({ dateOrder: v })}
             options={[{ value: "dm", label: "День, месяц" }, { value: "md", label: "Месяц, день" }]} />
           <Segmented<DisplaySettings["dateSep"]> wide label="Разделитель" value={settings.dateSep}
-            onChange={(v) => setDisplay({ dateSep: v })}
-            options={[{ value: "dot", label: "Нижняя точка" }, { value: "colon", label: "Двоеточие" }]} />
+            onChange={(v) =>
+              setDisplay(
+                settings.indicatorsManual
+                  ? { dateSep: v, indicators: { ...settings.indicators, upper: v === "colon", lower: true } }
+                  : { dateSep: v },
+              )
+            }
+            options={[{ value: "dot", label: "Точка" }, { value: "colon", label: "Двоеточие" }]} />
         </div>
       );
     case "temp":
@@ -521,7 +618,7 @@ export function ClockStudio({ status, demo }: PageProps) {
 
   const frame = displayFrame(settings, now);
   const info = modeInfo(mode);
-  const badge = DEVICE_BADGE[info.device];
+  const badge = info.device === "ane" && !clock.value?.showEnabled ? DEVICE_BADGE.preview : DEVICE_BADGE[info.device];
   const percent = toPercent(brightness);
   const quasarRaw = clock.lastOk?.display.brightnessRaw ?? null;
 
@@ -561,7 +658,7 @@ export function ClockStudio({ status, demo }: PageProps) {
             min={0.01} max={1} step={0.01} onChange={(v) => setDisplay({ brightness: v })} />
           <dl className="bright-split">
             <div><dt>Предпросмотр</dt><dd>{percent}% яркости рисунка</dd></div>
-            <div><dt>На колонку уйдёт</dt><dd>{rawFor(percent)} из 170 (ШИМ)</dd></div>
+            <div><dt>Выбранная яркость кадра</dt><dd>{rawFor(percent)} из 170 (ШИМ)</dd></div>
             <div><dt>Штатные часы Quasar</dt><dd>{quasarRaw === null ? "нет чтения" : `${quasarRaw} из 170, своя настройка`}</dd></div>
           </dl>
         </section>

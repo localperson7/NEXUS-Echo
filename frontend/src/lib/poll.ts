@@ -16,7 +16,8 @@ export interface PollOptions {
 
 export function startPolling(
   task: (signal: AbortSignal) => Promise<void>,
-  intervalMs: number,
+  /** A number, or a function read before each wait (lets the interval follow its subscribers). */
+  intervalMs: number | (() => number),
   { active = () => true }: PollOptions = {},
 ): Poller {
   const controller = new AbortController();
@@ -50,7 +51,7 @@ export function startPolling(
       followUp = false;
       return run();
     }
-    timer = setTimeout(() => void run(), intervalMs);
+    timer = setTimeout(() => void run(), typeof intervalMs === "function" ? intervalMs() : intervalMs);
   }
 
   void run();

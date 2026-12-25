@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Untitled Echo in its own window. The server is the same one `alice-on` runs, so the window,
+# the terminal and the commands never fight over port 8787.
+set -euo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+data="$HOME/.local/share/untitled-echo"
+address="http://127.0.0.1:8787/"
+mkdir -p "$data"
+
+up() { curl -s -o /dev/null --max-time 1 "$address"; }
+window() {
+  # Its own profile: the window is its own program and closing it can be waited for.
+  google-chrome-stable --app="$address" --user-data-dir="$data/window" --class=untitled-echo \
+    --password-store=basic --disable-background-mode --no-first-run --no-default-browser-check "$@" >/dev/null 2>&1
+}
+
+# A second start while it runs only shows the window.
+exec 9>"$data/lock"
+if ! flock -n 9; then window; exit 0; fi
+
+started=""
+if ! up; then
+  if ! "$here/alice-on" --no-terminal --no-browser >"$data/start.log" 2>&1 9>&-; then
+    notify-send "Untitled Echo" "Не удалось запустить. Подробности: $data/start.log" 2>/dev/null || true
+    cat "$data/start.log" >&2
+    exit 1
+  fi
+  started=1
+fi
+
+if [ "${1:-}" = --no-window ]; then sleep "${2:-3}"; else window 9>&-; fi
+
+# Stop only what this window started, and not while the Echo terminal is still open.
+if [ -n "$started" ] && ! "$here/alice-status" --json 2>/dev/null |
+  python3 -I -c 'import json,sys; sys.exit(0 if (json.load(sys.stdin).get("terminal") or {}).get("running") else 1)' 2>/dev/null; then
+  "$here/alice-off" >>"$data/start.log" 2>&1 || true
+fi

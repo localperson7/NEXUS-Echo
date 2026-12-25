@@ -26,11 +26,14 @@ fn main() {
         None => eprintln!("  config:   (none found — using defaults + ANE_* env)"),
     }
     match &config.device_host {
-        Some(h) => eprintln!(
-            "  device:   {h} (adb {}, ssh {}, luna {})",
+        // The address stays out of logs: it is in the config file for whoever needs it.
+        Some(_) => eprintln!(
+            "  device:   configured (adb {}, ssh {}, luna {})",
             config.adb_port, config.ssh_port, config.luna_port
         ),
-        None => eprintln!("  device:   not configured (set ANE_DEVICE_HOST) — demo mode still works"),
+        None => {
+            eprintln!("  device:   not configured (set ANE_DEVICE_HOST) — demo mode still works")
+        }
     }
     eprintln!("  static:   {}", config.static_dir.display());
     if config.allow_lan {
@@ -38,5 +41,7 @@ fn main() {
     }
 
     let state = Arc::new(AppState::new(config, config_path.is_some()));
+    // On SIGTERM/SIGINT: give back the clock and the ring if ANE changed them, then exit.
+    ane_backend::shutdown::install(Arc::clone(&state));
     server::serve(listener, state);
 }

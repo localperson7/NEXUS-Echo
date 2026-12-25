@@ -1,17 +1,22 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { DeviceFace } from "../lib/clock";
 import { describePreview, displayFrame, useDisplay } from "../lib/display";
+import { ledLook, POSITIONS, type Rgb } from "../lib/rgb";
 import { glyph, SEGMENTS, type Segment } from "../lib/segments";
 
 /*
  * Yandex Station Mini 2 with clock (YNDX-00020), drawn in code.
  *
  * Proportions follow the official spec: Ø 97 mm × 54 mm, seen from ~18° above.
- * Fabric sides, a matte top panel with the light ring along its edge and the
- * volume / Alice / microphone buttons, and the front display: four
- * seven-segment digits of white LEDs behind the fabric. The display shows
- * exactly what Clock Studio has selected; the ring only lights for states the
- * real ring has (red blink — no connection, green arc — volume change).
+ * Fabric sides, a matte top panel with the volume / Alice / microphone buttons,
+ * and the front display: four seven-segment digits of white LEDs behind the
+ * fabric.
+ *
+ * The RGB light ring is the SMALL ring around the Alice button in the centre of
+ * the top panel — not the outer edge, which is only the housing. It has the six
+ * positions the speaker exposes in sysfs (mini2:*:ring1–6) and is drawn only
+ * from a real readback: no reading → unlit slots; a dark ring → dark. Nothing
+ * here lights it for effect.
  */
 
 export type StationMood = "online" | "playing" | "offline" | "idle";
@@ -72,31 +77,41 @@ function useClock(active: boolean) {
   return now;
 }
 
-/** True for 2.5 s after the reported volume changes, like the real ring. */
-function useVolumeFlash(volume: number | null) {
-  const prev = useRef(volume);
-  const [flash, setFlash] = useState(false);
-  useEffect(() => {
-    const before = prev.current;
-    prev.current = volume;
-    if (volume === null || before === null || before === volume) return;
-    setFlash(true);
-    const id = setTimeout(() => setFlash(false), 2500);
-    return () => clearTimeout(id);
-  }, [volume]);
-  return flash;
+// The ring around the Alice button, in top-down units (the Alice key has r = 10).
+const RING_R = 19;
+const RING_GAP = 9; // degrees between positions
+
+function ringArc(i: number) {
+  const span = 360 / POSITIONS;
+  // Position 1 at the back (top of the drawing), clockwise. The physical order is not verified.
+  const a0 = ((-90 + i * span - span / 2 + RING_GAP / 2) * Math.PI) / 180;
+  const a1 = ((-90 + i * span + span / 2 - RING_GAP / 2) * Math.PI) / 180;
+  const p = (a: number) => `${(Math.cos(a) * RING_R).toFixed(2)} ${(Math.sin(a) * RING_R).toFixed(2)}`;
+  return `M ${p(a0)} A ${RING_R} ${RING_R} 0 0 1 ${p(a1)}`;
 }
 
 const MOOD_LABEL: Record<StationMood, string> = {
   online: "колонка в сети",
   playing: "играет музыка",
-  offline: "колонка не отвечает, кольцо мигает красным",
+  offline: "колонка не отвечает",
   idle: "нет данных о колонке",
 };
 
-export function Station({ mood, volume = null, device = null, stale = null }: {
+export function describeStationRing(ring: Rgb[] | null | undefined): string {
+  if (!ring) return "состояние кольца не прочитано";
+  const lit = ring.filter((c) => ledLook(c).alpha > 0).length;
+  return lit === 0 ? "кольцо погашено" : `кольцо горит (${lit} из ${ring.length} позиций)`;
+}
+
+export function Station({ mood, device = null, stale = null, ring = null, ringStale = false, unavailable = false, ringLabel }: {
   mood: StationMood;
-  volume?: number | null;
+  /** Six positions as read from the speaker (lib/rgb), or null when the ring was not read. */
+  ring?: Rgb[] | null;
+  /** The ring reading is not current: drawn faded. */
+  ringStale?: boolean;
+  /** The Dashboard requested a device reading but none is available. */
+  unavailable?: boolean;
+  ringLabel?: string;
   /** When given, the display shows exactly these segments (confirmed device state), not the preview. */
   device?: DeviceFace | null;
   /** The device reading is not current: drawn dimmed and labelled with its time. */
@@ -106,28 +121,26 @@ export function Station({ mood, volume = null, device = null, stale = null }: {
   const u = (name: string) => `url(#${id}-${name})`;
   const settings = useDisplay();
   // Re-render each second while the preview changes with time (clock, timer, date at midnight).
-  const now = useClock(!device && settings.mode !== "text" && settings.mode !== "temp");
+  const now = useClock(!unavailable && !device && settings.mode !== "text" && settings.mode !== "temp");
   const preview = displayFrame(settings, now);
-  const lit: Set<Segment>[] = device
+  const lit: Set<Segment>[] = unavailable ? CELLS.map(() => new Set<Segment>()) : device
     ? device.segments.map((s) => new Set(Array.from(s).filter((c): c is Segment => (SEGMENTS as readonly string[]).includes(c))))
     : preview.cells.map((ch) => glyph(ch));
   // Upper colon dot = PLUS2, lower = PLUS1 (see lib/indicators.ts for where that comes from).
-  const ind = device
+  const ind = unavailable ? { upper: false, lower: false, minus: false, degree: false } : device
     ? { upper: device.upper, lower: device.lower, minus: device.minus, degree: device.degree }
     : { upper: preview.upper, lower: preview.lower, minus: preview.minus, degree: preview.degree };
   const brightness = device ? device.brightness : settings.brightness;
-  const shown = device ? device.label : describePreview(settings, preview);
-  const flash = useVolumeFlash(volume);
-  const ring = flash ? "volume" : mood === "offline" ? "alert" : "off";
-  const level = Math.max(4, Math.min(100, volume ?? 0));
+  const shown = unavailable ? "нет чтения" : device ? device.label : describePreview(settings, preview);
+  const leds = ring && ring.length === POSITIONS ? ring.map(ledLook) : null;
   const ledOpacity = (0.28 + 0.72 * brightness) * (mood === "idle" ? 0.85 : 1);
 
   return (
     <svg
-      className={`station station--${mood} station--${settings.body} station--ring-${ring}${device && stale ? " station--stale" : ""}`}
+      className={`station station--${mood} station--${settings.body}${device && stale ? " station--stale" : ""}`}
       viewBox="28 36 344 300"
       role="img"
-      aria-label={`Станция Мини 2 с часами: на дисплее ${shown}${device ? (stale ? ` (${stale})` : " (прочитано с колонки)") : ""}, ${MOOD_LABEL[mood]}`}
+      aria-label={`Станция Мини 2 с часами: на дисплее ${shown}${device ? (stale ? ` (${stale})` : " (прочитано с колонки)") : ""}, ${ringLabel ?? describeStationRing(leds ? ring : null)}${ringStale && !ringLabel ? " (устарело)" : ""}, ${MOOD_LABEL[mood]}`}
     >
       <defs>
         {/* side: key light from the upper left, rim light on the right */}
@@ -159,11 +172,6 @@ export function Station({ mood, volume = null, device = null, stale = null }: {
           <stop offset="0" className="st-shadow-0" />
           <stop offset="1" className="st-shadow-1" />
         </radialGradient>
-        <radialGradient id={`${id}-spill`} cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0.55" className="st-spill-0" />
-          <stop offset="0.86" className="st-spill-1" />
-          <stop offset="1" className="st-spill-2" />
-        </radialGradient>
         {/* knitted fabric: offset rows of tiny loops */}
         <pattern id={`${id}-knit`} width="4" height="3.4" patternUnits="userSpaceOnUse">
           <rect className="st-knit" x="0.3" y="0.3" width="1.5" height="1.2" rx="0.6" />
@@ -191,9 +199,6 @@ export function Station({ mood, volume = null, device = null, stale = null }: {
             <feMergeNode in="b" />
             <feMergeNode in="SourceGraphic" />
           </feMerge>
-        </filter>
-        <filter id={`${id}-soft`} x="-20%" y="-50%" width="140%" height="200%">
-          <feGaussianBlur stdDeviation="9" />
         </filter>
         <clipPath id={`${id}-sideclip`}>
           <path d={SIDE} />
@@ -228,21 +233,24 @@ export function Station({ mood, volume = null, device = null, stale = null }: {
       <ellipse cx={CX} cy={TOP - 1.5} rx={RX - 7} ry={RY - 2.4} fill={u("lid")} />
       <path className="st-lip" d={`M${CX - RX + 7} ${TOP - 1.5} A${RX - 7} ${RY - 2.4} 0 0 0 ${CX + RX - 7} ${TOP - 1.5}`} />
 
-      {/* light ring along the edge of the top panel */}
-      <ellipse className="st-ring-spill" cx={CX} cy={TOP - 2} rx={RX - 14} ry={RY - 5} fill={u("spill")} />
-      <ellipse className="st-ring-groove" cx={CX} cy={TOP - 2} rx={RX - 19} ry={RY - 6.2} />
-      <g className="st-ring" filter={u("glow")}>
-        <ellipse className="st-ring__arc" cx={CX} cy={TOP - 2} rx={RX - 19} ry={RY - 6.2} pathLength={100}
-          strokeDasharray={ring === "volume" ? `${level} 100` : undefined} />
-      </g>
-      <ellipse className="st-ring-halo" cx={CX} cy={TOP - 12} rx={RX - 10} ry={RY - 2} filter={u("soft")} />
-
       {/* buttons printed on the top panel, drawn top-down and foreshortened */}
       <g className="st-keys" transform={`translate(${CX} ${TOP - 2}) scale(1 ${RY / RX})`}>
         <rect x="-82" y="-2" width="20" height="4" rx="2" />
         <rect x="62" y="-2" width="20" height="4" rx="2" />
         <rect x="70" y="-12" width="4" height="24" rx="2" />
         <circle className="st-keys__alice" cx="0" cy="0" r="10" />
+        {/* the RGB ring around the Alice button: six positions, from the device reading only */}
+        <g className={`st-ring${ringStale ? " st-ring--stale" : ""}`} data-ring={leds ? "read" : "unknown"}>
+          {Array.from({ length: POSITIONS }, (_, i) => (
+            <path key={`slot${i}`} className="st-ring__slot" d={ringArc(i)} />
+          ))}
+          <g filter={u("glow")}>
+            {leds?.map((l, i) => l.alpha > 0 && (
+              <path key={`led${i}`} className="st-ring__led" data-position={i + 1} d={ringArc(i)}
+                stroke={l.color} strokeOpacity={l.alpha} />
+            ))}
+          </g>
+        </g>
         <g transform="translate(0 -64)">
           <rect x="-4" y="-10" width="8" height="14" rx="4" />
           <path className="st-keys__line" d="M-8 0 a8 8 0 0 0 16 0 M0 8 v5" />

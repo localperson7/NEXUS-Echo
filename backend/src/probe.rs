@@ -121,7 +121,9 @@ pub fn parse_http_response(bytes: &[u8]) -> (Option<u16>, Option<String>, Option
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let server = head.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("server").then(|| sanitize(v, 80))
+        k.trim()
+            .eq_ignore_ascii_case("server")
+            .then(|| sanitize(v, 80))
     });
     let lower = body.to_ascii_lowercase();
     let title = lower.find("<title").and_then(|start| {
@@ -147,7 +149,13 @@ fn classify(err: &std::io::Error) -> ProbeState {
 }
 
 pub fn probe_service(host: &str, kind: ServiceKind, port: u16, timeout: Duration) -> ServiceResult {
-    let mut result = ServiceResult { kind, port, state: ProbeState::Error, latency_ms: None, detail: None };
+    let mut result = ServiceResult {
+        kind,
+        port,
+        state: ProbeState::Error,
+        latency_ms: None,
+        detail: None,
+    };
     let Some(addr) = resolve(host, port) else {
         result.state = ProbeState::Unresolved;
         result.detail = Some("имя хоста не разрешается".into());
@@ -202,7 +210,11 @@ pub fn probe_service(host: &str, kind: ServiceKind, port: u16, timeout: Duration
 }
 
 /// Probe all known services in parallel.
-pub fn probe_all(host: &str, ports: &[(ServiceKind, u16)], timeout: Duration) -> Vec<ServiceResult> {
+pub fn probe_all(
+    host: &str,
+    ports: &[(ServiceKind, u16)],
+    timeout: Duration,
+) -> Vec<ServiceResult> {
     let handles: Vec<_> = ports
         .iter()
         .map(|&(kind, port)| {
@@ -261,7 +273,12 @@ mod tests {
                 let _ = s.write_all(b"SSH-2.0-dropbear_test\r\n");
             }
         });
-        let r = probe_service("127.0.0.1", ServiceKind::Ssh, port, Duration::from_millis(800));
+        let r = probe_service(
+            "127.0.0.1",
+            ServiceKind::Ssh,
+            port,
+            Duration::from_millis(800),
+        );
         assert_eq!(r.state, ProbeState::Reachable);
         assert_eq!(r.detail.as_deref(), Some("SSH-2.0-dropbear_test"));
         assert!(r.latency_ms.is_some());
@@ -270,8 +287,17 @@ mod tests {
     #[test]
     fn closed_port_is_reported_as_refused() {
         // Bind then drop to obtain a port that is (almost certainly) closed.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let r = probe_service("127.0.0.1", ServiceKind::Adb, port, Duration::from_millis(500));
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let r = probe_service(
+            "127.0.0.1",
+            ServiceKind::Adb,
+            port,
+            Duration::from_millis(500),
+        );
         assert_eq!(r.state, ProbeState::Refused);
         assert!(r.latency_ms.is_none());
     }
@@ -289,7 +315,12 @@ mod tests {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n<title>Luna</title>");
             }
         });
-        let r = probe_service("127.0.0.1", ServiceKind::Luna, port, Duration::from_millis(800));
+        let r = probe_service(
+            "127.0.0.1",
+            ServiceKind::Luna,
+            port,
+            Duration::from_millis(800),
+        );
         let req = rx.recv().unwrap();
         assert!(req.starts_with("GET / HTTP/1.0\r\n"));
         assert_eq!(r.detail.as_deref(), Some("HTTP 200 · «Luna»"));

@@ -21,8 +21,9 @@ export interface DisplaySettings {
   brightness: number;
   /** Up to 4 characters, shown right-aligned. */
   text: string;
-  /** The two colon dots, the minus and the degree sign, used together with the text. */
+  /** Manual settings shared by all five modes. */
   indicators: Indicators;
+  indicatorsManual: boolean;
   dateOrder: DateOrder;
   dateSep: DateSep;
   /** Whole degrees, −99..999. */
@@ -45,7 +46,7 @@ export const BODY_COLORS: { value: BodyColor; label: string }[] = [
 ];
 
 export const DEFAULT_DISPLAY: DisplaySettings = {
-  mode: "time", hour12: false, blink: true, brightness: 0.8, text: "HI", indicators: NO_INDICATORS,
+  mode: "time", hour12: false, blink: false, brightness: 0.8, text: "HI", indicators: NO_INDICATORS, indicatorsManual: false,
   dateOrder: "dm", dateSep: "dot", temp: 21, timerTotal: 300, timerStartedAt: null,
   body: "black", source: "device",
 };
@@ -58,6 +59,7 @@ export function parseDisplay(raw: unknown): DisplaySettings {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return d;
   const r = raw as Record<string, unknown>;
   const bool = (v: unknown, fb: boolean) => (typeof v === "boolean" ? v : fb);
+  const indicators = parseIndicators(r.indicators);
   return {
     mode: MODES.some((m) => m.id === r.mode) ? (r.mode as DisplayMode) : d.mode,
     hour12: bool(r.hour12, d.hour12),
@@ -65,7 +67,8 @@ export function parseDisplay(raw: unknown): DisplaySettings {
     brightness: typeof r.brightness === "number" && r.brightness >= 0 && r.brightness <= 1 ? r.brightness : d.brightness,
     text: typeof r.text === "string" ? Array.from(r.text).slice(0, 4).join("") : d.text,
     // Settings saved before ANE-05.2 have no indicators: all off, as they were drawn then.
-    indicators: parseIndicators(r.indicators),
+    indicators,
+    indicatorsManual: bool(r.indicatorsManual, Object.values(indicators).some(Boolean)),
     dateOrder: r.dateOrder === "dm" || r.dateOrder === "md" ? r.dateOrder : d.dateOrder,
     dateSep: r.dateSep === "dot" || r.dateSep === "colon" ? r.dateSep : d.dateSep,
     temp: typeof r.temp === "number" && validTemp(r.temp) ? r.temp : d.temp,
@@ -100,7 +103,7 @@ export function getDisplay(): DisplaySettings {
 }
 
 export function setDisplay(patch: Partial<DisplaySettings>) {
-  current = parseDisplay({ ...snapshot(), ...patch });
+  current = parseDisplay({ ...snapshot(), ...(patch.indicators && { indicatorsManual: true }), ...patch });
   try {
     globalThis.localStorage?.setItem(KEY, JSON.stringify(current));
   } catch {
@@ -139,18 +142,31 @@ export interface PreviewFrame extends Indicators {
  * The frame the current mode asks for at `now`: text and indicators. For "ane" modes this is
  * exactly what Show sends to the speaker; time and timer are drawn here only.
  */
-export function modeFrame(s: DisplaySettings, now: Date): ModeFrame & { device: ModeDevice } {
-  const device = modeInfo(s.mode).device;
+function formattedFrame(s: DisplaySettings, now: Date): ModeFrame {
   switch (s.mode) {
-    case "text": return { text: s.text, indicators: s.indicators, device };
-    case "date": return { ...dateFrame(now, s.dateOrder, s.dateSep), device };
-    case "temp": return { ...(tempFrame(s.temp) ?? tempFrame(21)!), device };
-    case "timer": return { ...timerFrame(timerLeft(s.timerTotal, s.timerStartedAt, now.getTime())), device };
-    case "time": {
-      const colon = !s.blink || now.getSeconds() % 2 === 0;
-      return { text: timeCells(now, s.hour12).join(""), indicators: { ...NO_INDICATORS, upper: colon, lower: colon }, device };
-    }
+    case "text": return { text: s.text, indicators: s.indicators };
+    case "date": return dateFrame(now, s.dateOrder, s.dateSep);
+    case "temp": return tempFrame(s.temp) ?? tempFrame(21)!;
+    case "timer": return timerFrame(timerLeft(s.timerTotal, s.timerStartedAt, now.getTime()));
+    case "time": return { text: timeCells(now, s.hour12).join(""), indicators: { ...NO_INDICATORS, upper: true, lower: true } };
   }
+}
+
+export const blinksColon = (s: DisplaySettings) => s.mode === "time" && s.blink;
+
+export function modeFrame(s: DisplaySettings, now: Date): ModeFrame & { device: ModeDevice } {
+  const frame = formattedFrame(s, now);
+  const manual = s.indicatorsManual ? s.indicators : frame.indicators;
+  const on = now.getSeconds() % 2 === 0;
+  const indicators = blinksColon(s) ? { ...manual, upper: on, lower: on } : manual;
+  return { text: frame.text, indicators, device: modeInfo(s.mode).device };
+}
+
+export function setPreviewIndicator(id: keyof Indicators, enabled: boolean, now = new Date()) {
+  const settings = snapshot();
+  if (blinksColon(settings) && (id === "upper" || id === "lower")) return;
+  const manual = modeFrame({ ...settings, blink: false }, now).indicators;
+  setDisplay({ indicators: { ...manual, [id]: enabled } });
 }
 
 /**
@@ -168,10 +184,24 @@ export function describePreview(s: DisplaySettings, f: PreviewFrame): string {
   const text = f.cells.join("");
   const extras = describeIndicators(f);
   switch (s.mode) {
-    case "time": return `${f.cells[0]}${f.cells[1]}:${f.cells[2]}${f.cells[3]}`.trim();
-    case "date": return `дата ${text.slice(0, 2)}${s.dateSep === "dot" ? "." : ":"}${text.slice(2)}`;
-    case "temp": return `${text.trim()}°`;
-    case "timer": return `таймер ${text.slice(0, 2)}:${text.slice(2)}`;
+    case "time": {
+      const time = `${f.cells[0]}${f.cells[1]}:${f.cells[2]}${f.cells[3]}`.trim();
+      const other = blinksColon(s) || f.colon ? describeIndicators({ ...f, upper: false, lower: false }) : extras;
+      return other ? `${time} + ${other}` : time;
+    }
+    case "date": {
+      const separator = f.colon ? ":" : f.lower ? "." : f.upper ? "·" : " ";
+      const other = describeIndicators({ ...f, upper: false, lower: false });
+      return `дата ${text.slice(0, 2)}${separator}${text.slice(2)}${other ? ` + ${other}` : ""}`;
+    }
+    case "temp": {
+      const other = describeIndicators({ ...f, degree: false });
+      return `${text.trim()}${f.degree ? "°" : ""}${other ? ` + ${other}` : ""}`;
+    }
+    case "timer": {
+      const other = f.colon ? describeIndicators({ ...f, upper: false, lower: false }) : extras;
+      return `таймер ${text.slice(0, 2)}:${text.slice(2)}${other ? ` + ${other}` : ""}`;
+    }
     case "text": {
       const t = text.trim() ? `текст «${text.trim()}»` : "пустой текст";
       return extras ? `${t} + ${extras}` : t;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { EMPTY, freshness, onAnswer, onFailure, POLL, TIMEOUT_MS, type Freshness, type LiveState } from "./freshness";
+import { noteAnswer } from "./events";
 import { record } from "./history";
 import { fetchLive, percentOf, type LiveData } from "./live";
 import { startPolling, type Poller } from "./poll";
@@ -29,6 +30,10 @@ function remember(resource: Resource, value: LiveData[Resource]) {
 interface Channel {
   state: LiveState<LiveData[Resource]>;
   listeners: Set<() => void>;
+  /** Listeners that need the resource polled. Passive watchers (the top bar) only read along. */
+  users: number;
+  /** Poll interval each active user asked for; the poller uses the shortest one. */
+  intervals: number[];
   poller: Poller | null;
 }
 
@@ -37,7 +42,7 @@ const channels = new Map<Resource, Channel>();
 function channel(resource: Resource): Channel {
   let ch = channels.get(resource);
   if (!ch) {
-    ch = { state: EMPTY, listeners: new Set(), poller: null };
+    ch = { state: EMPTY, listeners: new Set(), users: 0, intervals: [], poller: null };
     channels.set(resource, ch);
   }
   return ch;
@@ -54,12 +59,16 @@ function onVisibility() {
   if (visible()) channels.forEach((ch) => ch.poller?.trigger());
 }
 
-function subscribe(resource: Resource, listener: () => void): () => void {
+/** Exported for tests; components use useLive / useLiveWatch. */
+export function subscribe(resource: Resource, listener: () => void, poll = true, intervalMs: number = POLL[resource]): () => void {
   const ch = channel(resource);
   ch.listeners.add(listener);
+  if (!poll) return () => ch.listeners.delete(listener);
+  ch.users += 1;
+  ch.intervals.push(intervalMs);
   if (!ch.poller) {
     if (channels.size && [...channels.values()].every((c) => !c.poller)) {
-      document.addEventListener("visibilitychange", onVisibility);
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     }
     ch.poller = startPolling(
       async (signal) => {
@@ -67,28 +76,59 @@ function subscribe(resource: Resource, listener: () => void): () => void {
           const value = await fetchLive(resource, AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]));
           if (signal.aborted) return;
           remember(resource, value);
+          const prev = ch.state.value;
           publish(ch, onAnswer(ch.state, value, Date.now()));
+          noteAnswer(resource, prev, value);
         } catch (error) {
           // Keep the last reading (shown marked stale or offline) instead of blanking the panel.
           if (!signal.aborted) publish(ch, onFailure(ch.state, describeFetchError(error)));
         }
       },
-      POLL[resource],
+      () => Math.min(...(ch.intervals.length ? ch.intervals : [POLL[resource]])),
       { active: visible },
     );
   }
   return () => {
     ch.listeners.delete(listener);
-    if (ch.listeners.size === 0) {
+    ch.users -= 1;
+    const at = ch.intervals.indexOf(intervalMs);
+    if (at >= 0) ch.intervals.splice(at, 1);
+    if (ch.users === 0) {
       ch.poller?.stop();
       ch.poller = null;
-      if ([...channels.values()].every((c) => !c.poller)) document.removeEventListener("visibilitychange", onVisibility);
+      // Nobody reads it any more: forget the readings. A later visit starts from "waiting"
+      // instead of judging (and diffing against) a reading from a previous visit.
+      publish(ch, EMPTY);
+      if ([...channels.values()].every((c) => !c.poller) && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     }
   };
 }
 
-export function useLive<K extends Resource>(resource: K, enabled: boolean) {
-  const sub = useCallback((fn: () => void) => (enabled ? subscribe(resource, fn) : () => {}), [resource, enabled]);
+/**
+ * Read a resource only while some other component polls it: never starts requests of its own.
+ * The top bar uses it so its connection badge agrees with the page without extra ADB calls.
+ */
+export function useLiveWatch<K extends Resource>(resource: K) {
+  const sub = useCallback((fn: () => void) => subscribe(resource, fn, false), [resource]);
+  const snapshot = useCallback(() => channel(resource).state, [resource]);
+  return useSyncExternalStore(sub, snapshot, () => EMPTY) as LiveState<LiveData[K]>;
+}
+
+/** True while some component keeps this resource polled. */
+export const isPolled = (resource: Resource) => channel(resource).poller !== null;
+
+/** Current shared state of a resource (tests and passive readers). */
+export const peekLive = (resource: Resource) => channel(resource).state;
+
+/**
+ * @param intervalMs how often this component needs fresh data (default: the resource's schedule).
+ *   Overview panels ask for less; the shared poller follows the most demanding active user.
+ */
+export function useLive<K extends Resource>(resource: K, enabled: boolean, intervalMs: number = POLL[resource]) {
+  const sub = useCallback((fn: () => void) => (enabled ? subscribe(resource, fn, true, intervalMs) : () => {}),
+    [resource, enabled, intervalMs]);
   const snapshot = useCallback(() => (enabled ? channel(resource).state : EMPTY), [resource, enabled]);
   const state = useSyncExternalStore(sub, snapshot, () => EMPTY) as LiveState<LiveData[K]>;
   const retry = useCallback(() => channel(resource).poller?.trigger(), [resource]);
@@ -96,11 +136,12 @@ export function useLive<K extends Resource>(resource: K, enabled: boolean) {
 }
 
 /** Freshness of a live resource, re-evaluated every second so a reading turns stale on screen on time. */
-export function useFreshness<K extends Resource>(resource: K, state: LiveState<LiveData[K]>): Freshness & { now: number } {
+export function useFreshness<K extends Resource>(resource: K, state: LiveState<LiveData[K]>,
+  intervalMs: number = POLL[resource]): Freshness & { now: number } {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
-  return { ...freshness(state, now, POLL[resource]), now };
+  return { ...freshness(state, now, intervalMs), now };
 }

@@ -16,17 +16,31 @@ pub struct Config {
     pub clock_writes: bool,
     /// Owner opt-in for writes to the light ring (ANE_RGB_WRITES=1). Off by default.
     pub rgb_writes: bool,
+    /// Managed grants for one scoped action in each studio.
+    pub clock_dim: bool,
+    pub rgb_preset: bool,
     pub device_host: Option<String>,
     pub adb_port: u16,
     pub ssh_port: u16,
     pub luna_port: u16,
     pub probe_timeout_ms: u64,
     pub static_dir: PathBuf,
+    pub audio_dir: Option<PathBuf>,
+    pub audio_upload_limit: usize,
+    pub audio_playback: bool,
+    pub audio_bt_sink: Option<String>,
+    pub audio_stream_volume: u8,
+    /// Owner opt-in for Speak on Speaker in Alice's own voice (ANE_ALICE_SPEECH=1). Off by default.
+    pub alice_speech: bool,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum ConfigError {
-    InvalidValue { key: String, value: String, reason: &'static str },
+    InvalidValue {
+        key: String,
+        value: String,
+        reason: &'static str,
+    },
     NonLoopbackBind(SocketAddr),
 }
 
@@ -53,12 +67,20 @@ impl Default for Config {
             spotify_controls: false,
             clock_writes: false,
             rgb_writes: false,
+            clock_dim: false,
+            rgb_preset: false,
             device_host: None,
             adb_port: 5555,
             ssh_port: 2222,
             luna_port: 8100,
             probe_timeout_ms: 900,
             static_dir: PathBuf::from("../frontend/dist"),
+            audio_dir: None,
+            audio_upload_limit: crate::audio_library::DEFAULT_LIMIT,
+            audio_playback: false,
+            audio_bt_sink: None,
+            audio_stream_volume: 50,
+            alice_speech: false,
         }
     }
 }
@@ -109,18 +131,56 @@ fn parse_port(key: &str, v: &str) -> Result<u16, ConfigError> {
 }
 
 impl Config {
+    pub fn local_audio_allowed(&self) -> bool {
+        self.bind.ip().is_loopback() && !self.allow_lan
+    }
+
+    pub fn audio_target(&self) -> Option<&str> {
+        (self.audio_playback && self.local_audio_allowed())
+            .then_some(self.audio_bt_sink.as_deref())
+            .flatten()
+            .filter(|target| crate::audio_playback::valid_target(target))
+    }
+
     pub fn spotify_controls_enabled(&self) -> bool {
-        self.spotify_controls && self.bind.ip().is_loopback() && !self.allow_lan && self.device_host.is_some()
+        self.spotify_controls
+            && self.bind.ip().is_loopback()
+            && !self.allow_lan
+            && self.device_host.is_some()
     }
 
     /// Same rule as Spotify: explicit flag, loopback-only panel, configured device.
     pub fn clock_writes_enabled(&self) -> bool {
-        self.clock_writes && self.bind.ip().is_loopback() && !self.allow_lan && self.device_host.is_some()
+        self.clock_writes
+            && self.bind.ip().is_loopback()
+            && !self.allow_lan
+            && self.device_host.is_some()
     }
 
     /// Same rule as the clock: explicit flag, loopback-only panel, configured device.
     pub fn rgb_writes_enabled(&self) -> bool {
-        self.rgb_writes && self.bind.ip().is_loopback() && !self.allow_lan && self.device_host.is_some()
+        self.rgb_writes
+            && self.bind.ip().is_loopback()
+            && !self.allow_lan
+            && self.device_host.is_some()
+    }
+
+    pub fn clock_dim_enabled(&self) -> bool {
+        self.clock_writes_enabled()
+            || (self.clock_dim && self.local_audio_allowed() && self.device_host.is_some())
+    }
+
+    pub fn rgb_preset_enabled(&self) -> bool {
+        self.rgb_writes_enabled()
+            || (self.rgb_preset && self.local_audio_allowed() && self.device_host.is_some())
+    }
+
+    /// Same rule as the clock: explicit flag, loopback-only panel, configured device.
+    pub fn alice_speech_enabled(&self) -> bool {
+        self.alice_speech
+            && self.bind.ip().is_loopback()
+            && !self.allow_lan
+            && self.device_host.is_some()
     }
 
     /// Build config from an explicit map (file values overlaid by env values).
@@ -140,6 +200,54 @@ impl Config {
                 "ANE_SPOTIFY_CONTROLS" => c.spotify_controls = v == "1",
                 "ANE_CLOCK_WRITES" => c.clock_writes = v == "1",
                 "ANE_RGB_WRITES" => c.rgb_writes = v == "1",
+                "ANE_CLOCK_DIM" => c.clock_dim = v == "1",
+                "ANE_RGB_PRESET" => c.rgb_preset = v == "1",
+                "ANE_AUDIO_PLAYBACK" => c.audio_playback = v == "1",
+                "ANE_ALICE_SPEECH" => c.alice_speech = v == "1",
+                "ANE_AUDIO_DIR" if Path::new(v).is_absolute() => {
+                    c.audio_dir = Some(PathBuf::from(v))
+                }
+                "ANE_AUDIO_DIR" => {
+                    return Err(ConfigError::InvalidValue {
+                        key: key.clone(),
+                        value: String::new(),
+                        reason: "expected an absolute private directory",
+                    })
+                }
+                "ANE_AUDIO_MAX_MB" => {
+                    c.audio_upload_limit = v
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|mb| (1..=32).contains(mb))
+                        .map(|mb| mb * 1024 * 1024)
+                        .ok_or(ConfigError::InvalidValue {
+                            key: key.clone(),
+                            value: v.into(),
+                            reason: "expected 1..32 MiB",
+                        })?;
+                }
+                "ANE_AUDIO_BT_SINK" if v.is_empty() => c.audio_bt_sink = None,
+                "ANE_AUDIO_BT_SINK" if crate::audio_playback::valid_target(v) => {
+                    c.audio_bt_sink = Some(v.into())
+                }
+                "ANE_AUDIO_BT_SINK" => {
+                    return Err(ConfigError::InvalidValue {
+                        key: key.clone(),
+                        value: String::new(),
+                        reason: "expected an exact PipeWire Bluetooth sink name",
+                    })
+                }
+                "ANE_AUDIO_STREAM_VOLUME" => {
+                    c.audio_stream_volume = v
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or(ConfigError::InvalidValue {
+                            key: key.clone(),
+                            value: v.into(),
+                            reason: "expected 1..100",
+                        })?;
+                }
                 "ANE_DEVICE_HOST" => {
                     if v.is_empty() {
                         c.device_host = None;
@@ -214,7 +322,10 @@ mod tests {
     use super::*;
 
     fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -237,13 +348,24 @@ mod tests {
     fn rejects_non_loopback_bind_without_opt_in() {
         let err = Config::from_map(&map(&[("ANE_BIND", "0.0.0.0:8787")])).unwrap_err();
         assert!(matches!(err, ConfigError::NonLoopbackBind(_)));
-        let ok = Config::from_map(&map(&[("ANE_BIND", "0.0.0.0:8787"), ("ANE_ALLOW_LAN", "1")]));
+        let ok = Config::from_map(&map(&[
+            ("ANE_BIND", "0.0.0.0:8787"),
+            ("ANE_ALLOW_LAN", "1"),
+        ]));
         assert!(ok.is_ok());
     }
 
     #[test]
     fn rejects_hosts_with_schemes_users_or_paths() {
-        for bad in ["http://x", "root@10.0.0.2", "10.0.0.2/a", "a b", "-x.lan", "", "x..y"] {
+        for bad in [
+            "http://x",
+            "root@10.0.0.2",
+            "10.0.0.2/a",
+            "a b",
+            "-x.lan",
+            "",
+            "x..y",
+        ] {
             assert!(!is_valid_host(bad), "{bad} should be rejected");
         }
         for good in ["192.168.0.10", "yandex-mini.lan", "::1", "station"] {

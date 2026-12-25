@@ -1,7 +1,7 @@
 //! Minimal HTTP/1.1 primitives: request-head parsing, responses, Host-header
 //! guard (DNS-rebinding protection) and safe static-path resolution.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -43,7 +43,10 @@ pub fn parse_head(raw: &[u8]) -> Result<Request, ParseError> {
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or(ParseError::Malformed)?;
     let mut parts = request_line.split(' ');
-    let method = parts.next().filter(|m| !m.is_empty()).ok_or(ParseError::Malformed)?;
+    let method = parts
+        .next()
+        .filter(|m| !m.is_empty())
+        .ok_or(ParseError::Malformed)?;
     let target = parts.next().ok_or(ParseError::Malformed)?;
     let version = parts.next().ok_or(ParseError::Malformed)?;
     if !version.starts_with("HTTP/1.") || parts.next().is_some() || !target.starts_with('/') {
@@ -63,21 +66,23 @@ pub fn parse_head(raw: &[u8]) -> Result<Request, ParseError> {
     })
 }
 
-/// Read the request head. The API does not accept a request body.
-pub fn read_head<R: Read>(stream: &mut R) -> Result<Request, ParseError> {
+/// Read just the bounded HTTP head. Bytes buffered after the blank line remain
+/// available for the one endpoint which accepts a body.
+pub fn read_head<R: BufRead>(stream: &mut R) -> Result<Request, ParseError> {
+    let mut bounded = stream.take(MAX_HEAD_BYTES as u64 + 1);
     let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
     loop {
-        let n = stream.read(&mut chunk).map_err(|_| ParseError::Incomplete)?;
+        let n = bounded
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| ParseError::Incomplete)?;
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err(ParseError::TooLarge);
+        }
         if n == 0 {
             return Err(ParseError::Incomplete);
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if buf.ends_with(b"\r\n\r\n") {
             return parse_head(&buf);
-        }
-        if buf.len() > MAX_HEAD_BYTES {
-            return Err(ParseError::TooLarge);
         }
     }
 }
@@ -89,7 +94,9 @@ pub fn host_allowed(host_header: Option<&str>, bound_port: u16, allow_any: bool)
     if allow_any {
         return true;
     }
-    let Some(host) = host_header else { return false };
+    let Some(host) = host_header else {
+        return false;
+    };
     let host = host.trim().to_ascii_lowercase();
     ["127.0.0.1", "localhost", "[::1]"]
         .iter()
@@ -101,27 +108,48 @@ pub struct Response {
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub cache: &'static str,
+    pub media: Option<MediaRange>,
+}
+
+pub struct MediaRange {
+    pub length: usize,
+    pub total: usize,
+    pub range: Option<(usize, usize)>,
 }
 
 impl Response {
     pub fn json(status: u16, body: String) -> Response {
-        Response { status, content_type: "application/json; charset=utf-8", body: body.into_bytes(), cache: "no-store" }
+        Response {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: body.into_bytes(),
+            cache: "no-store",
+            media: None,
+        }
     }
 
     pub fn text(status: u16, body: &str) -> Response {
-        Response { status, content_type: "text/plain; charset=utf-8", body: body.as_bytes().to_vec(), cache: "no-store" }
+        Response {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: body.as_bytes().to_vec(),
+            cache: "no-store",
+            media: None,
+        }
     }
 
     pub fn reason(status: u16) -> &'static str {
         match status {
             200 => "OK",
             202 => "Accepted",
+            206 => "Partial Content",
             400 => "Bad Request",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             409 => "Conflict",
             413 => "Payload Too Large",
+            416 => "Range Not Satisfiable",
             500 => "Internal Server Error",
             503 => "Service Unavailable",
             _ => "Unknown",
@@ -134,9 +162,22 @@ impl Response {
             self.status,
             Self::reason(self.status),
             self.content_type,
-            self.body.len(),
+            self.media
+                .as_ref()
+                .map_or(self.body.len(), |range| range.length),
             self.cache
         );
+        if let Some(media) = &self.media {
+            head.push_str("Accept-Ranges: bytes\r\n");
+            if let Some((start, end)) = media.range {
+                head.push_str(&format!(
+                    "Content-Range: bytes {start}-{end}/{}\r\n",
+                    media.total
+                ));
+            } else if self.status == 416 {
+                head.push_str(&format!("Content-Range: bytes */{}\r\n", media.total));
+            }
+        }
         head.push_str(concat!(
             "X-Content-Type-Options: nosniff\r\n",
             "X-Frame-Options: DENY\r\n",
@@ -166,7 +207,9 @@ pub fn resolve_static(root: &Path, url_path: &str) -> Option<PathBuf> {
             && seg != "."
             && seg != ".."
             && !seg.starts_with('.')
-            && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
         if !ok {
             return None;
         }
@@ -185,6 +228,7 @@ pub fn content_type_for(path: &Path) -> &'static str {
         "png" => "image/png",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
+        "glb" => "model/gltf-binary",
         "map" => "application/json; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -195,8 +239,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serves_station_model_as_binary_gltf() {
+        let root = Path::new("dist");
+        let asset = resolve_static(root, "/assets/models/station-mini2-VXU5CJEK.glb").unwrap();
+        assert_eq!(content_type_for(&asset), "model/gltf-binary");
+    }
+
+    #[test]
     fn parses_basic_get() {
-        let r = parse_head(b"GET /api/status?demo=1 HTTP/1.1\r\nHost: localhost:8787\r\n\r\n").unwrap();
+        let r =
+            parse_head(b"GET /api/status?demo=1 HTTP/1.1\r\nHost: localhost:8787\r\n\r\n").unwrap();
         assert_eq!(r.method, "GET");
         assert_eq!(r.path, "/api/status");
         assert!(r.query_flag("demo"));
@@ -207,8 +259,14 @@ mod tests {
     #[test]
     fn rejects_malformed_request_lines() {
         assert_eq!(parse_head(b"GET\r\n\r\n"), Err(ParseError::Malformed));
-        assert_eq!(parse_head(b"GET http://evil/ HTTP/1.1\r\n\r\n"), Err(ParseError::Malformed));
-        assert_eq!(parse_head(b"GET / SPDY/3\r\n\r\n"), Err(ParseError::Malformed));
+        assert_eq!(
+            parse_head(b"GET http://evil/ HTTP/1.1\r\n\r\n"),
+            Err(ParseError::Malformed)
+        );
+        assert_eq!(
+            parse_head(b"GET / SPDY/3\r\n\r\n"),
+            Err(ParseError::Malformed)
+        );
     }
 
     #[test]
@@ -233,8 +291,18 @@ mod tests {
     fn static_resolution_rejects_traversal() {
         let root = Path::new("/srv/dist");
         assert_eq!(resolve_static(root, "/"), Some(root.join("index.html")));
-        assert_eq!(resolve_static(root, "/assets/app.js"), Some(root.join("assets/app.js")));
-        for bad in ["/../etc/passwd", "/a/../../b", "/%2e%2e/x", "/.env", "//x", "/a\\b"] {
+        assert_eq!(
+            resolve_static(root, "/assets/app.js"),
+            Some(root.join("assets/app.js"))
+        );
+        for bad in [
+            "/../etc/passwd",
+            "/a/../../b",
+            "/%2e%2e/x",
+            "/.env",
+            "//x",
+            "/a\\b",
+        ] {
             assert_eq!(resolve_static(root, bad), None, "{bad}");
         }
     }

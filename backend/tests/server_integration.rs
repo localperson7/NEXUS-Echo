@@ -33,7 +33,10 @@ fn raw(port: u16, request: &str) -> (u16, String, String) {
 }
 
 fn get(port: u16, path: &str) -> (u16, String, String) {
-    raw(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"))
+    raw(
+        port,
+        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )
 }
 
 fn temp_dist() -> PathBuf {
@@ -52,13 +55,84 @@ fn health_endpoint_reports_read_only() {
     assert!(head.contains("application/json"));
     assert!(head.contains("Content-Security-Policy"));
     assert!(body.contains(r#""read_only":true"#));
+    assert!(body.contains(r#""hardware_writes":false"#));
+    assert!(body.contains(r#""audio_playback":false"#));
+    assert!(body.contains(r#""alice_speech":false"#));
+}
+
+fn speak_post(port: u16, origin: &str, body: &str) -> (u16, String) {
+    let request = format!(
+        "POST /api/speak HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\
+         Sec-Fetch-Site: same-origin\r\nX-ANE-Action: speak\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, _, body) = raw(port, &request);
+    (status, body)
+}
+
+#[test]
+fn alice_speech_is_locked_by_default_and_reported_apart_from_hardware_writes() {
+    // Off by default: a valid phrase from the panel origin is refused before ADB is contacted.
+    let port = start_with(|c| c.device_host = Some("192.0.2.1".into()));
+    let origin = format!("http://127.0.0.1:{port}");
+    let (status, body) = speak_post(port, &origin, r#"{"text":"Привет"}"#);
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(r#""error":"locked""#), "{body}");
+    let (_, _, state) = get(port, "/api/speak");
+    assert!(state.contains(r#""enabled":false"#), "{state}");
+
+    // Enabled: health says so, clock/RGB/Spotify stay off. Only rejected requests are sent here,
+    // so the test never opens the speech channel.
+    let port = start_with(|c| {
+        c.device_host = Some("192.0.2.1".into());
+        c.alice_speech = true;
+    });
+    let (_, _, health) = get(port, "/api/health");
+    assert!(health.contains(r#""read_only":false"#), "{health}");
+    assert!(health.contains(r#""hardware_writes":false"#), "{health}");
+    assert!(health.contains(r#""audio_playback":false"#), "{health}");
+    assert!(health.contains(r#""alice_speech":true"#), "{health}");
+    let (status, _) = speak_post(port, "https://evil.invalid", r#"{"text":"Привет"}"#);
+    assert_eq!(status, 403);
+    let origin = format!("http://127.0.0.1:{port}");
+    let (status, _) = speak_post(port, &origin, r#"{"text":"<speak>a</speak>"}"#);
+    assert_eq!(status, 400);
+    let (_, _, state) = get(port, "/api/speak");
+    assert!(
+        state.contains(r#""enabled":true"#) && state.contains(r#""job":0"#),
+        "{state}"
+    );
+}
+
+#[test]
+fn approved_audio_playback_is_reported_apart_from_hardware_writes() {
+    let port = start_with(|c| {
+        c.device_host = Some("192.0.2.1".into());
+        c.audio_playback = true;
+        c.audio_bt_sink = Some("bluez_output.AA_BB_CC_DD_EE_FF.1".into());
+    });
+    let (_, _, health) = get(port, "/api/health");
+    // Not read-only any more, but clock, RGB and Spotify commands stay off.
+    assert!(health.contains(r#""read_only":false"#), "{health}");
+    assert!(health.contains(r#""hardware_writes":false"#), "{health}");
+    assert!(health.contains(r#""audio_playback":true"#), "{health}");
+    let origin = format!("http://127.0.0.1:{port}");
+    let (status, body) = spotify_post(port, "pause", &origin);
+    assert_eq!(status, 403);
+    assert!(body.contains(r#""error":"locked""#), "{body}");
 }
 
 #[test]
 fn non_get_methods_are_rejected() {
     let port = start(None, temp_dist());
     for m in ["POST", "PUT", "DELETE", "PATCH"] {
-        let (status, _, body) = raw(port, &format!("{m} /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"));
+        let (status, _, body) = raw(
+            port,
+            &format!(
+                "{m} /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
         assert_eq!(status, 405, "{m}");
         assert!(body.contains("read_only"));
     }
@@ -67,7 +141,10 @@ fn non_get_methods_are_rejected() {
 #[test]
 fn foreign_host_header_is_forbidden() {
     let port = start(None, temp_dist());
-    let (status, _, _) = raw(port, "GET /api/status HTTP/1.1\r\nHost: attacker.example\r\n\r\n");
+    let (status, _, _) = raw(
+        port,
+        "GET /api/status HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
+    );
     assert_eq!(status, 403);
 }
 
@@ -89,7 +166,9 @@ fn live_probe_against_closed_local_ports_reports_offline() {
     let (status, _, body) = get(port, "/api/status");
     assert_eq!(status, 200);
     assert!(body.contains(r#""mode":"live""#));
-    assert!(!body.contains(r#""overall":"online""#) || std::env::var("ANE_TEST_LOCAL_SPEAKER").is_ok());
+    assert!(
+        !body.contains(r#""overall":"online""#) || std::env::var("ANE_TEST_LOCAL_SPEAKER").is_ok()
+    );
 }
 
 #[test]
@@ -117,7 +196,12 @@ fn malformed_request_gets_400() {
 fn start_with(configure: impl FnOnce(&mut Config)) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let mut cfg = Config { bind: listener.local_addr().unwrap(), static_dir: temp_dist(), probe_timeout_ms: 300, ..Config::default() };
+    let mut cfg = Config {
+        bind: listener.local_addr().unwrap(),
+        static_dir: temp_dist(),
+        probe_timeout_ms: 300,
+        ..Config::default()
+    };
     configure(&mut cfg);
     let state = Arc::new(AppState::new(cfg, false));
     std::thread::spawn(move || server::serve(listener, state));
@@ -125,10 +209,13 @@ fn start_with(configure: impl FnOnce(&mut Config)) -> u16 {
 }
 
 fn spotify_post(port: u16, action: &str, origin: &str) -> (u16, String) {
-    let (status, _, body) = raw(port, &format!(
-        "POST /api/spotify/{action} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\
+    let (status, _, body) = raw(
+        port,
+        &format!(
+            "POST /api/spotify/{action} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n\
          X-ANE-Action: spotify\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
-    ));
+        ),
+    );
     (status, body)
 }
 
@@ -141,7 +228,10 @@ fn live_routes_report_unconfigured_without_contacting_adb() {
         assert!(head.contains("application/json"));
         assert!(body.contains(r#""state":"unconfigured""#), "{path}: {body}");
         // An unavailable device must never look like zeroed telemetry.
-        assert!(!body.contains("cpu_percent") && !body.contains(r#""playback""#), "{path}: {body}");
+        assert!(
+            !body.contains("cpu_percent") && !body.contains(r#""playback""#),
+            "{path}: {body}"
+        );
     }
 }
 
@@ -161,7 +251,10 @@ fn spotify_commands_are_locked_by_default_even_from_the_panel_origin() {
 
 #[test]
 fn enabled_spotify_commands_still_reject_cross_site_and_lan_requests() {
-    let port = start_with(|c| { c.device_host = Some("192.0.2.1".into()); c.spotify_controls = true; });
+    let port = start_with(|c| {
+        c.device_host = Some("192.0.2.1".into());
+        c.spotify_controls = true;
+    });
     let (_, _, health) = get(port, "/api/health");
     assert!(health.contains(r#""read_only":false"#));
     let (status, body) = spotify_post(port, "pause", "https://evil.example");
@@ -176,7 +269,11 @@ fn enabled_spotify_commands_still_reject_cross_site_and_lan_requests() {
     assert_eq!(status, 405);
 
     // Opting into LAN exposure disables controls even when the flag is set.
-    let lan = start_with(|c| { c.device_host = Some("192.0.2.1".into()); c.spotify_controls = true; c.allow_lan = true; });
+    let lan = start_with(|c| {
+        c.device_host = Some("192.0.2.1".into());
+        c.spotify_controls = true;
+        c.allow_lan = true;
+    });
     let (status, body) = spotify_post(lan, "pause", &format!("http://127.0.0.1:{lan}"));
     assert_eq!(status, 403);
     assert!(body.contains(r#""error":"locked""#));
@@ -189,11 +286,20 @@ fn rgb_is_read_only_by_default_end_to_end() {
     let (status, head, body) = get(port, "/api/rgb");
     assert_eq!(status, 200);
     assert!(head.contains("application/json"));
-    assert!(body.contains(r#""state":"unconfigured""#) && body.contains(r#""writes_enabled":false"#), "{body}");
-    assert!(!body.contains(r#""leds""#), "no invented ring state: {body}");
+    assert!(
+        body.contains(r#""state":"unconfigured""#) && body.contains(r#""writes_enabled":false"#),
+        "{body}"
+    );
+    assert!(
+        !body.contains(r#""leds""#),
+        "no invented ring state: {body}"
+    );
 
     // Configured, owner has NOT opted in (even with clock writes on): every ring command is refused.
-    let port = start_with(|c| { c.device_host = Some("192.0.2.1".into()); c.clock_writes = true; });
+    let port = start_with(|c| {
+        c.device_host = Some("192.0.2.1".into());
+        c.clock_writes = true;
+    });
     for action in ["show?color=ff0000&brightness=10", "restore"] {
         let (status, _, body) = raw(port, &format!(
             "POST /api/rgb/{action} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\
@@ -202,6 +308,11 @@ fn rgb_is_read_only_by_default_end_to_end() {
         assert_eq!(status, 403, "{action}");
         assert!(body.contains(r#""error":"locked""#), "{action}: {body}");
     }
-    let (status, _, _) = raw(port, &format!("PUT /api/rgb/show HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"));
+    let (status, _, _) = raw(
+        port,
+        &format!(
+            "PUT /api/rgb/show HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
     assert_eq!(status, 405);
 }

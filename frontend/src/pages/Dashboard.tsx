@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import type { PageProps } from "../App";
 import { Icon } from "../components/Icon";
 import { Callout, CapBadge, Dot, EmptyState, Panel } from "../components/ui";
-import { Station, type StationMood } from "../components/Station";
+import type { StationMood } from "../components/Station";
+import { Station3D } from "../components/Station3D";
+import { ChangeLog, OVERVIEW_MS, StationNow } from "../components/StationNow";
 import { Vitals, vitalsNote } from "../components/Vitals";
 import { clockTime, freshnessLabel, type Freshness } from "../lib/freshness";
 import { formatUptime, type Info } from "../lib/live";
-import { connectionView, formatAgo, formatLatency, PROBE_LABEL, probeTone } from "../lib/status";
+import { formatAgo, formatLatency, PROBE_LABEL, probeTone } from "../lib/status";
 import type { StatusPayload } from "../lib/types";
 import { useFreshness, useLive } from "../lib/useLive";
 import { describePreview, displayFrame, useDisplay } from "../lib/display";
@@ -104,19 +106,15 @@ export function DisplayReadout({ go, device, wanted, fresh }: {
   const old = device && fresh.kind !== "live" && fresh.okAt !== null ? (fresh.kind === "offline" ? "offline" : "stale") : null;
   const reading = device && `${describeDevice(device.display)} · яркость ${percentOfMax(device.display)}% · ${CONTROLLER[device.controller]}`;
   return (
-    <p className={`hero__display${old ? ` hero__display--${old}` : ""}`} data-freshness={device ? fresh.kind : "preview"}>
+    <p className={`hero__display${old ? ` hero__display--${old}` : ""}`} data-freshness={device || wanted ? fresh.kind : "preview"}>
       {device && !old && <span>Дисплей колонки: {reading}</span>}
       {device && old && (
         <span role="status">
           {old === "offline" ? "Нет связи с колонкой" : "Устарело"} · последнее чтение дисплея в {clockTime(fresh.okAt!)}: {reading}
         </span>
       )}
-      {!device && (
-        <span>
-          {wanted ? "Колонка не прочитана, показан предпросмотр: " : "Предпросмотр: "}
-          {parts.filter(Boolean).join(", ")} · яркость {Math.round(d.brightness * 100)}%
-        </span>
-      )}
+      {!device && wanted && <span>Дисплей колонки: {fresh.kind === "waiting" ? "ожидание чтения" : "чтение недоступно"}</span>}
+      {!device && !wanted && <span>Предпросмотр: {parts.filter(Boolean).join(", ")} · яркость {Math.round(d.brightness * 100)}%</span>}
       <button className="link-btn" onClick={() => go("clock")}>
         Изменить в Clock Studio
       </button>
@@ -129,14 +127,21 @@ function Hero({ p, status, info, uptime, uptimeStale }: {
 }) {
   const { refresh, busy, go } = p;
   const now = useNow();
-  const view = connectionView(p.conn);
-  const spotify = useLive("spotify", status.mode === "live");
+  const view = p.link;
+  const demo = p.demo || status.synthetic;
+  const live = status.mode === "live" && !demo;
+  const spotify = useLive("spotify", live);
+  // The real ring, read back from the speaker. Shown only from a reading, never lit for effect.
+  const rgb = useLive("rgb", live, OVERVIEW_MS);
+  const rgbReading = useFreshness("rgb", rgb, OVERVIEW_MS);
+  const rgbFresh = view.kind === "offline" ? "offline" : rgbReading.kind;
   const display = useDisplay();
-  const wantDevice = status.mode === "live" && display.source === "device";
+  const wantDevice = live && display.source === "device";
   const clock = useLive("clock", wantDevice);
-  const clockFresh = useFreshness("clock", clock);
+  const clockReading = useFreshness("clock", clock);
+  const clockFresh = view.kind === "offline" ? { ...clockReading, kind: "offline" as const } : clockReading;
   // The last real reading, live or cached; a cached one is always drawn and described as such.
-  const face = clock.lastOk;
+  const face = wantDevice ? clock.lastOk : null;
   const staleFace = face && clockFresh.kind !== "live" ? freshnessLabel(clockFresh, clockFresh.now) : null;
   const playing = spotify.value?.state === "ok" && spotify.value.playback === "playing";
   const unconfigured = status.mode === "unconfigured";
@@ -150,12 +155,13 @@ function Hero({ p, status, info, uptime, uptimeStale }: {
   return (
     <section className="hero glass" aria-labelledby="device-name">
       <div className="hero__stage">
-        <Station mood={stationMood(status, playing)} volume={spotify.value?.state === "ok" ? spotify.value.volume : null}
-          device={face ? deviceFace(face) : null} stale={staleFace} />
+        <Station3D mood={stationMood(status, playing)} device={face ? deviceFace(face) : null} stale={staleFace}
+          ring={rgb.lastOk?.ring.leds ?? null} ringFresh={live ? rgbFresh : null}
+          live={live} demo={demo} />
         <DisplayReadout go={go} device={face} wanted={wantDevice} fresh={clockFresh} />
       </div>
       <div className="hero__body">
-        <p className={`hero__state hero__state--${view.tone}`}>
+        <p className={`hero__state hero__state--${view.tone}`} data-link={view.kind}>
           <Dot tone={view.tone} />
           <span>{view.label}</span>
           <span className="hero__hint">{view.hint}</span>
@@ -254,6 +260,11 @@ function DashboardReady(p: PageProps & { status: StatusPayload }) {
 
       <Vitals metrics={m} info={i} note={note} fresh={live ? metricsFresh : null} />
 
+      <div className="dash__now">
+        <StationNow live={live} link={p.link} />
+        <ChangeLog />
+      </div>
+
       <div className="dash__bottom">
         <div className="dash__col">
           <Panel title="Сервисы" desc="Проверка доступности без входа и без протоколов" flush className="glass">
@@ -332,7 +343,7 @@ function DashboardReady(p: PageProps & { status: StatusPayload }) {
 
         <Panel title="Возможности" desc="Что уже работает и что ждёт проверки" flush className="glass">
           <ul className="caps caps--grid">
-            {status.capabilities.map((c) => (
+            {status.capabilities.filter((c) => c.status !== "planned").map((c) => (
               <li key={c.id} className="caps__item">
                 <div>
                   <div className="caps__title">{c.title}</div>

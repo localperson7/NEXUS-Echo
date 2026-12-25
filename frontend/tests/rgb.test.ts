@@ -5,9 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { EMPTY, freshness, maxAge, onAnswer, onFailure, POLL, type LiveState } from "../src/lib/freshness";
 import {
   compareRing, DISCOVERED_CAPS, expectedRing, hexToRgb, ledLook, parseRgb, POSITIONS, rgbQuery, ringGradient, scaleRaw,
-  sendRgb, toHex, type RgbData, type RgbOk,
+  describeRgbPlan, planRgb, sendRgb, toHex, VERIFIED_RING, type RgbData, type RgbOk,
 } from "../src/lib/rgb";
-import { CapabilityMatrix, RingActions, RingNow, RingTop } from "../src/pages/RgbStudio";
+import { CapabilityMatrix, RingActions, RingNow, ringPlanTarget, RingTop } from "../src/pages/RgbStudio";
 
 const T0 = 1_795_860_079_000;
 
@@ -138,6 +138,23 @@ test("Ring now: a live reading is compared, a stale one is dated and never compa
   const offline = ringNow(onAnswer(live(), parseRgb({ state: "offline", message: "Колонка недоступна.", writes_enabled: false, capabilities: [] }), T0 + 5000), T0 + 5000);
   assert.match(offline, /devnow__notice--offline/);
   assert.match(offline, /кольцо погашено/, "the last reading stays, marked");
+
+  // Scoped preset_only mode (RGB_PRESET=1): editor preview colours are not flagged as a false mismatch while idle.
+  const presetIdle = onAnswer(EMPTY as LiveState<RgbData>, ok({ writes_enabled: true, preset_only: true, durations: [10] }), T0);
+  const presetIdleHtml = ringNow(presetIdle, T0 + 1000);
+  assert.match(presetIdleHtml, /Не отправлялось/);
+  assert.doesNotMatch(presetIdleHtml, /Отличается от запрошенного|cmp--diff/);
+  assert.match(presetIdleHtml, /разрешён только проверенный синий кадр #2f54ff/);
+  // When the verified blue preset is actively lit on the speaker (controller === "ane"), RingNow confirms the match.
+  const presetLit = onAnswer(EMPTY as LiveState<RgbData>, ok({
+    writes_enabled: true,
+    preset_only: true,
+    controller: "ane",
+    ring: { kind: "solid", leds: Array(6).fill("#05081a"), brightness_raw: 26, brightness_max: 255 },
+  }), T0);
+  const presetLitHtml = ringNow(presetLit, T0 + 1000);
+  assert.match(presetLitHtml, /Совпадает с запрошенным/);
+  assert.match(presetLitHtml, /подтвердила все шесть позиций/);
 });
 
 test("ring drawing: interactive positions are buttons, the device ring is an image", () => {
@@ -155,8 +172,8 @@ test("ring drawing: interactive positions are buttons, the device ring is an ima
 
 test("capability matrix: only what ANE proved is confirmed; nothing unknown is advertised as working", () => {
   const html = renderToStaticMarkup(createElement(CapabilityMatrix, { caps: DISCOVERED_CAPS, fromDevice: false }));
-  assert.equal((html.match(/>Подтверждено</g) ?? []).length, 3, "reading, static colour and restore — proven on the speaker");
-  assert.deepEqual(DISCOVERED_CAPS.filter((c) => c.support === "confirmed").map((c) => c.id), ["read_state", "static_color", "restore"]);
+  assert.equal((html.match(/>Проверено на колонке</g) ?? []).length, 4);
+  assert.deepEqual(DISCOVERED_CAPS.filter((c) => c.support === "confirmed").map((c) => c.id), ["read_state", "blue_preset", "static_color", "restore"]);
   assert.match(html, /Не поддерживается/);
   assert.match(html, /Неизвестно/);
   assert.doesNotMatch(html, />Доступно</, "offline matrix offers nothing");
@@ -174,8 +191,8 @@ test("actions: locked by default; effects and stale readings never write; restor
     return html.slice(start, html.indexOf(">", start) + 1);
   };
   const locked = render(ok(), true, { colors: RED6, percent: 20 });
-  assert.match(locked, /ANE_RGB_WRITES=1/);
-  assert.match(button(locked, "Зажечь на колонке"), /disabled/);
+  assert.match(locked, /RGB_PRESET=1/);
+  assert.match(button(locked, "Синий #2f54ff"), /disabled/);
 
   const open = ok({ writes_enabled: true });
   assert.doesNotMatch(button(render(open, true, { colors: RED6, percent: 20 }), "Зажечь на колонке"), /disabled/);
@@ -189,5 +206,58 @@ test("actions: locked by default; effects and stale readings never write; restor
   const pending = render(ok({ writes_enabled: true, restore_pending: true, restore_error: "Колонка недоступна." }), false, null);
   assert.doesNotMatch(button(pending, "Вернуть подсветку"), /disabled/);
   assert.match(pending, /Возврат не подтверждён: Колонка недоступна/);
-  assert.match(render(null, true, null), /Запись выключена/, "no reading yet: locked, nothing offered");
+  assert.match(render(null, true, null), /Заблокировано/, "no reading yet: locked");
+
+  const scoped = ok({ writes_enabled: true, preset_only: true, durations: [10] });
+  const blue = render(scoped, true, { colors: RED6, percent: 20 });
+  assert.match(blue, /Проверено на колонке.*Доступно/);
+  assert.doesNotMatch(button(blue, "Зажечь синий на 10 с"), /disabled/);
+  assert.doesNotMatch(blue, /Сколько держать цвет|Зажечь на колонке/);
+  assert.match(blue, /Проверить без записи/);
+  assert.equal(rgbQuery(VERIFIED_RING), "color=2f54ff&brightness=10&duration=10");
+  // In presetOnly mode, dry-run checks the selected editor frame (request), never the fixed blue preset.
+  const editorReq = { colors: RED6, percent: 20 };
+  const target = ringPlanTarget(editorReq, true, 300);
+  assert.deepEqual(target, editorReq);
+  assert.equal(rgbQuery(target!), "color=ff0000&brightness=20");
+  assert.equal(ringPlanTarget(null, true, 300), null, "effects have no dry-run plan even in presetOnly mode");
+  const scopedEffect = render(scoped, true, null);
+  assert.doesNotMatch(scopedEffect, /Проверить без записи/);
+  assert.match(scopedEffect, /Эффекты — только предпросмотр/);
+  assert.match(button(render({ ...scoped, restorePending: true }, true, null), "Зажечь синий на 10 с"), /disabled/);
+});
+
+test("ring dry run is a GET without the write header and states nothing was sent", async () => {
+  const seen: { url?: string; init?: RequestInit } = {};
+  const plan = await planRgb({ colors: RED6, percent: 10 }, fakeFetch(200, {
+    dry_run: true, sent_to_device: false, writes_enabled: false, leds: Array(6).fill("#1a0000"), brightness_raw: 26, brightness_max: 255,
+  }, seen));
+  assert.equal(seen.url, "/api/rgb/plan?color=ff0000&brightness=10");
+  assert.equal(seen.init?.method, "GET");
+  assert.equal((seen.init?.headers as Record<string, string> | undefined)?.["X-ANE-Action"], undefined);
+  assert.equal(plan.brightnessRaw, 26);
+  assert.match(describeRgbPlan(plan), /все 6 позиций #1a0000.*26 из 255.*ничего не отправлено/);
+  await assert.rejects(planRgb({ colors: RED6, percent: 10 }, fakeFetch(200, { dry_run: true, leds: [] }, seen)), /не подтвердил/);
+  await assert.rejects(planRgb({ colors: RED6, percent: 0 }, fakeFetch(200, {}, seen)), /от 1 до 100/);
+});
+
+test("locked ring actions still offer the dry run, effects do not", () => {
+  const html = (request: { colors: typeof RED6; percent: number } | null) =>
+    renderToStaticMarkup(createElement(RingActions, { rgb: ok(), current: true, request, live: true, refresh: () => {} }));
+  assert.match(html({ colors: RED6, percent: 20 }), /Проверить без записи/);
+  assert.doesNotMatch(html(null), /Проверить без записи/);
+});
+
+test("ring colours are bounded: duration travels with the request and the expiry is shown", () => {
+  assert.equal(rgbQuery({ colors: RED6, percent: 20, duration: 60 }), "color=ff0000&brightness=20&duration=60");
+  assert.equal(rgbQuery({ colors: RED6, percent: 20 }), "color=ff0000&brightness=20", "backend default (5 min)");
+  assert.throws(() => rgbQuery({ colors: RED6, percent: 20, duration: 86400 }), /1, 5 или 15/);
+  const held = ok({ writes_enabled: true, restore_pending: true, expires_at_ms: 1_800_000_000_000, durations: [60, 300, 900, 7200] });
+  assert.equal(held.expiresAt, 1_800_000_000_000);
+  assert.deepEqual(held.durations, [60, 300, 900], "only bounded durations are offered");
+  assert.equal(ok().expiresAt, null);
+  const html = renderToStaticMarkup(createElement(RingActions, { rgb: held, current: true, request: { colors: RED6, percent: 20 }, live: true, refresh: () => {} }));
+  assert.match(html, /Зажечь на колонке, 5 мин/);
+  assert.match(html, /Сколько держать цвет/);
+  assert.match(html, /эквалайзер Spotiya/);
 });

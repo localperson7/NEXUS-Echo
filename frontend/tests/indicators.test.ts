@@ -19,10 +19,10 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const { Station } = await import("../src/components/Station");
 const { describeDevice, deviceFace, parseClock, sendClock, showQuery } = await import("../src/lib/clock");
 const { dateFrame, MODES, tempFrame, timerFrame, timerLeft } = await import("../src/lib/clockModes");
-const { DEFAULT_DISPLAY, describePreview, displayFrame, getDisplay, modeFrame, parseDisplay, setDisplay, subscribeDisplay } =
+const { DEFAULT_DISPLAY, describePreview, displayFrame, getDisplay, modeFrame, parseDisplay, setDisplay, setPreviewIndicator, subscribeDisplay } =
   await import("../src/lib/display");
 const { describeIndicators, fromLeds, INDICATORS, NO_INDICATORS, toLeds } = await import("../src/lib/indicators");
-const { compare, DeviceActions, IndicatorChecks, SegmentDisplay } = await import("../src/pages/ClockStudio");
+const { compare, DeviceActions, IndicatorChecks, ModeFields, SegmentDisplay } = await import("../src/pages/ClockStudio");
 type Indicators = import("../src/lib/indicators").Indicators;
 type DisplaySettings = import("../src/lib/display").DisplaySettings;
 type ClockOk = import("../src/lib/clock").ClockOk;
@@ -105,7 +105,7 @@ test("the backend's per-LED reading is shown by position and described honestly"
   assert.match(r.why, /индикаторы нет/);
 });
 
-test("indicator checkboxes: independent in text mode, set by the format elsewhere", () => {
+test("indicators stay editable in every mode except the two dots during automatic blinking", () => {
   const own = renderToStaticMarkup(createElement(IndicatorChecks, {
     settings: text({ ...NO_INDICATORS, minus: true }), frame: displayFrame(text({ ...NO_INDICATORS, minus: true }), AT),
   }));
@@ -116,9 +116,47 @@ test("indicator checkboxes: independent in text mode, set by the format elsewher
   assert.match(own, /на колонке ANE его ещё не проверял/, "placement is never presented as confirmed");
   const date: DisplaySettings = { ...DEFAULT_DISPLAY, mode: "date", dateSep: "dot" };
   const fixed = renderToStaticMarkup(createElement(IndicatorChecks, { settings: date, frame: displayFrame(date, AT) }));
-  assert.equal((fixed.match(/disabled=""/g) ?? []).length, 4);
+  assert.doesNotMatch(fixed, /disabled/);
   assert.equal((fixed.match(/checked=""/g) ?? []).length, 1, "the date separator is the lower dot");
-  assert.match(fixed, /индикаторы задаёт формат/);
+  // Default time mode has blink=false (matching native Quasar clock where colon is always solid), so dots stay editable.
+  assert.equal(DEFAULT_DISPLAY.blink, false);
+  const defaultTime = renderToStaticMarkup(createElement(IndicatorChecks, {
+    settings: DEFAULT_DISPLAY, frame: displayFrame(DEFAULT_DISPLAY, AT),
+  }));
+  assert.doesNotMatch(defaultTime, /disabled/);
+  const blinkingSettings: DisplaySettings = { ...DEFAULT_DISPLAY, blink: true };
+  const blinking = renderToStaticMarkup(createElement(IndicatorChecks, {
+    settings: blinkingSettings, frame: displayFrame(blinkingSettings, AT),
+  }));
+  assert.equal((blinking.match(/disabled=""/g) ?? []).length, 2);
+  assert.match(blinking, /Мигание управляет обеими точками/);
+});
+
+test("all combinations persist across modes and blinking preserves the manual dots", () => {
+  for (const { id: mode } of MODES) {
+    for (const indicators of ALL) {
+      const settings = { ...DEFAULT_DISPLAY, mode, indicators, indicatorsManual: true, blink: false };
+      assert.deepEqual(modeFrame(settings, AT).indicators, indicators, mode);
+    }
+  }
+  const indicators = { upper: true, lower: false, minus: true, degree: true };
+  setDisplay({ mode: "date", indicators, blink: true });
+  for (const mode of ["temp", "timer", "text", "time"] as const) {
+    setDisplay({ mode });
+    assert.deepEqual(getDisplay().indicators, indicators);
+  }
+  const even = modeFrame(getDisplay(), AT).indicators;
+  const odd = modeFrame(getDisplay(), new Date(AT.getTime() + 1000)).indicators;
+  assert.deepEqual(even, { ...indicators, lower: true });
+  assert.deepEqual(odd, { ...indicators, upper: false });
+  setPreviewIndicator("upper", false, AT);
+  setPreviewIndicator("minus", false, AT);
+  setDisplay({ blink: false });
+  assert.deepEqual(modeFrame(getDisplay(), AT).indicators, { ...indicators, minus: false });
+  const saved = parseDisplay(JSON.parse(store.get("ane.display.v1")!));
+  assert.ok(saved.indicatorsManual);
+  assert.deepEqual(modeFrame(saved, AT).indicators, modeFrame(getDisplay(), AT).indicators);
+  setDisplay(DEFAULT_DISPLAY);
 });
 
 test("settings survive a reload and old saved settings get no indicators", () => {
@@ -164,6 +202,16 @@ test("date, temperature and timer frames use only what the display has", () => {
   assert.deepEqual(displayFrame(t, AT).cells, [" ", " ", "-", "5"]);
   assert.equal(displayFrame(t, AT).degree, true);
   assert.equal(describePreview(t, displayFrame(t, AT)), "-5°");
+  // Date mode fields render both Order (День, месяц / Месяц, день) and Separator (Точка / Двоеточие) selectors.
+  const dateFieldsHtml = renderToStaticMarkup(
+    createElement(ModeFields, { settings: { ...DEFAULT_DISPLAY, mode: "date", dateOrder: "dm", dateSep: "dot" }, now: AT.getTime(), socTemp: null }),
+  );
+  assert.match(dateFieldsHtml, /Порядок/);
+  assert.match(dateFieldsHtml, /День, месяц/);
+  assert.match(dateFieldsHtml, /Месяц, день/);
+  assert.match(dateFieldsHtml, /Разделитель/);
+  assert.match(dateFieldsHtml, /Точка/);
+  assert.match(dateFieldsHtml, /Двоеточие/);
   // Only modes that are one static frame can go to the speaker.
   assert.deepEqual(MODES.map((m) => [m.id, m.device]),
     [["time", "quasar"], ["text", "ane"], ["date", "ane"], ["temp", "ane"], ["timer", "preview"]]);
@@ -191,6 +239,39 @@ test("actions: show once / temporarily only for writable frames; timer and time 
     assert.match(html, /Вернуть штатные часы/);
   }
   assert.match(render(text(NO_INDICATORS), false), /после свежего чтения/);
+  assert.match(writable, /Проверить без записи/);
+  assert.doesNotMatch(render({ ...DEFAULT_DISPLAY, mode: "time" }), /Проверить без записи/, "Quasar's time is never planned");
+  const locked = renderToStaticMarkup(createElement(DeviceActions, {
+    clock: { ...ok, writesEnabled: false }, current: true, settings: text(NO_INDICATORS), refresh: () => {}, live: true,
+  }));
+  assert.match(locked, /CLOCK_DIM=1/);
+  assert.match(locked, /Проверить без записи/, "dry run works while writes are locked");
+
+  // Quasar's time: no text of ANE's own, only its time at another brightness, bounded.
+  const timeHtml = render({ ...DEFAULT_DISPLAY, mode: "time" });
+  assert.match(timeHtml, /Яркость времени \d+% на 5 мин/);
+  assert.doesNotMatch(button(timeHtml, "Яркость времени"), /disabled/);
+  assert.match(button(render({ ...DEFAULT_DISPLAY, mode: "time" }, false), "Яркость времени"), /disabled/, "stale reading");
+  const anim = parseClock({
+    checked_at_ms: 1, state: "ok", controller: "quasar", light: null, quasar: null, writes_enabled: true, session: null,
+    restore_pending: false, restore_error: null, holds: [0, 60, 300, 900], capabilities: [],
+    display: { kind: "unknown", text: null, segments: ["a", "b", "c", "d"], colon: false, plus1: false, plus2: false,
+      minus: false, degree: false, brightness_raw: 40, brightness_max: 170 },
+  });
+  const animHtml = renderToStaticMarkup(createElement(DeviceActions, {
+    clock: anim, current: true, settings: { ...DEFAULT_DISPLAY, mode: "time" }, refresh: () => {}, live: true,
+  }));
+  assert.match(animHtml, /не время/);
+  assert.match(button(animHtml, "Яркость времени"), /disabled/, "never over an Alice animation");
+
+  const scoped = (settings: DisplaySettings) => renderToStaticMarkup(createElement(DeviceActions, {
+    clock: { ...ok, showEnabled: false }, current: true, settings, refresh: () => {}, live: true,
+  }));
+  assert.doesNotMatch(scoped(text(NO_INDICATORS)), /Показать один раз|Временно, 5 мин/);
+  const dimOnly = scoped({ ...DEFAULT_DISPLAY, mode: "time" });
+  assert.match(dimOnly, /Проверено на колонке.*Доступно/);
+  assert.match(dimOnly, /Яркость времени \d+% до 1 мин/);
+  assert.doesNotMatch(button(dimOnly, "Яркость времени"), /disabled/);
 
   // The request carries the indicators of the current mode and the result reports them back.
   const seen: { url?: string } = {};
@@ -203,3 +284,10 @@ test("actions: show once / temporarily only for writable frames; timer and time 
   assert.equal(seen.url, "/api/clock/show?text=-5&plus1=0&plus2=0&minus=0&degree=1&brightness=10&hold=300");
   assert.deepEqual(r.indicators, { ...NO_INDICATORS, degree: true });
 });
+
+function button(html: string, label: string) {
+  const at = html.lastIndexOf(label);
+  assert.ok(at > 0, `no "${label}" in ${html}`);
+  const start = html.lastIndexOf("<button", at);
+  return html.slice(start, html.indexOf(">", start) + 1);
+}

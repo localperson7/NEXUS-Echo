@@ -4,11 +4,12 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Station } from "../src/components/Station";
 import {
-  deviceFace, describeDevice, parseClock, percentOfMax, rawFor, sendClock, showQuery, toPercent, validText, type ClockOk,
+  describePlan, deviceFace, describeDevice, dimQuery, parseClock, percentOfMax, planClock, rawFor, sendClock, showQuery, toPercent, validText,
+  type ClockOk,
 } from "../src/lib/clock";
 import { DEFAULT_DISPLAY, parseDisplay } from "../src/lib/display";
 import { NO_INDICATORS } from "../src/lib/indicators";
-import { compare } from "../src/pages/ClockStudio";
+import { ClockCaps, compare } from "../src/pages/ClockStudio";
 
 // Shape of GET /api/clock from the owner's speaker (00:41, brightness 15 of 170).
 const REAL = {
@@ -88,7 +89,7 @@ test("a write is reported as applied only when the speaker confirmed it", async 
   const seen: { url?: string; init?: RequestInit } = {};
   const yes = await sendClock({ show: { text: "HI", indicators: NO_INDICATORS, percent: 25, hold: 60 } },
     fakeFetch(200, { confirmed: true, text: "  HI", brightness_raw: 43 }, seen));
-  assert.deepEqual(yes, { confirmed: true, text: "  HI", brightnessRaw: 43, indicators: null });
+  assert.deepEqual(yes, { confirmed: true, written: true, text: "  HI", brightnessRaw: 43, indicators: null });
   assert.equal(seen.url, "/api/clock/show?text=HI&plus1=0&plus2=0&minus=0&degree=0&brightness=25&hold=60");
   assert.equal(seen.init?.method, "POST");
   assert.deepEqual(seen.init?.headers, { "X-ANE-Action": "clock" });
@@ -105,6 +106,24 @@ test("a write is reported as applied only when the speaker confirmed it", async 
 test("requested vs confirmed: time mode matches Quasar's clock, text needs ANE's frame and brightness", () => {
   const c = ok();
   assert.equal(compare(DEFAULT_DISPLAY, c).match, true);
+  // Temporary brightness adjustment (dim) in time mode: controller is ANE, session.mode is dim, display.kind is time.
+  const dimmed: ClockOk = {
+    ...c,
+    controller: "ane",
+    session: { text: "время", mode: "dim", holdUntil: 1_800_000_000_000, yielding: false },
+    display: { ...c.display, kind: "time", brightnessRaw: rawFor(10) },
+  };
+  assert.equal(compare({ ...DEFAULT_DISPLAY, mode: "time", brightness: 0.1 }, dimmed).match, true);
+  assert.match(compare({ ...DEFAULT_DISPLAY, mode: "time", brightness: 0.1 }, dimmed).why, /штатное время Quasar с выбранной яркостью/);
+  assert.equal(compare({ ...DEFAULT_DISPLAY, mode: "time", brightness: 0.5 }, dimmed).match, false);
+  assert.match(compare({ ...DEFAULT_DISPLAY, mode: "time", brightness: 0.5 }, dimmed).why, /Время совпадает, яркость другая/);
+  // A text session that happens to look like 4 digits with colon in text mode does not count as Quasar time in time mode.
+  const fakeTimeText: ClockOk = {
+    ...dimmed,
+    session: { text: "0041", mode: "text", holdUntil: null, yielding: false },
+  };
+  assert.equal(compare({ ...DEFAULT_DISPLAY, mode: "time", brightness: 0.1 }, fakeTimeText).match, false);
+
   const wantText = parseDisplay({ mode: "text", text: "HI", brightness: 0.25 });
   assert.equal(compare(wantText, c).match, false);
   const shown: ClockOk = {
@@ -123,4 +142,82 @@ test("station draws the segments read from the speaker, including service symbol
   assert.equal((html.match(/class="st-seg st-seg--on"/g) ?? []).length, 6 + 6 + 4 + 2);
   assert.match(html, /st-extra--ring/);
   assert.doesNotMatch(html, /style=/);
+});
+
+test("hardware facts: light sensor and driver curve are read only and unknown when missing or odd", () => {
+  assert.equal(ok().lightSensorEnabled, null, "older backend: unknown, not off");
+  assert.equal(ok().brightnessCurve, null);
+  const c = parseClock({ ...structuredClone(REAL), hardware: { light_sensor_enabled: true, brightness_curve: [[1, 1], [60, 50], [255, 130]] } }) as ClockOk;
+  assert.equal(c.lightSensorEnabled, true);
+  assert.deepEqual(c.brightnessCurve, [[1, 1], [60, 50], [255, 130]]);
+  const odd = parseClock({ ...structuredClone(REAL), hardware: { light_sensor_enabled: "yes", brightness_curve: [[1, -1]] } }) as ClockOk;
+  assert.equal(odd.lightSensorEnabled, null);
+  assert.equal(odd.brightnessCurve, null);
+});
+
+test("dry run is a plain GET without the write header and only trusts an explicit no-write answer", async () => {
+  const seen: { url?: string; init?: RequestInit } = {};
+  const req = { text: "HI", indicators: NO_INDICATORS, percent: 10, hold: 0 };
+  const plan = await planClock(req, fakeFetch(200, {
+    dry_run: true, sent_to_device: false, writes_enabled: false, text: "  HI", brightness_raw: 17, brightness_max: 170, lit: 5,
+  }, seen));
+  assert.equal(seen.url, "/api/clock/plan?text=HI&plus1=0&plus2=0&minus=0&degree=0&brightness=10&hold=0");
+  assert.equal(seen.init?.method, "GET");
+  assert.equal((seen.init?.headers as Record<string, string> | undefined)?.["X-ANE-Action"], undefined, "a plan never carries the write header");
+  assert.deepEqual(plan, { text: "  HI", brightnessRaw: 17, brightnessMax: 170, lit: 5, writesEnabled: false });
+  assert.match(describePlan(plan), /«HI».*5 из 32.*17 из 170.*ничего не отправлено/);
+  await assert.rejects(planClock(req, fakeFetch(200, { dry_run: true, text: "  HI" }, seen)), /не подтвердил/);
+  await assert.rejects(planClock(req, fakeFetch(400, { message: "Недопустимый текст, яркость или время удержания." }, seen)), /Недопустимый/);
+  await assert.rejects(planClock({ ...req, text: "WWW" }, fakeFetch(200, {}, seen)), /символы/, "validated before leaving the browser");
+});
+
+test("time brightness: bounded request, its own route, and the session reports dim and yielding", async () => {
+  assert.equal(dimQuery({ percent: 30, hold: 300 }), "brightness=30&hold=300");
+  assert.throws(() => dimQuery({ percent: 30, hold: 0 }), /1, 5 или 15/, "never unbounded");
+  assert.throws(() => dimQuery({ percent: 0, hold: 60 }), /от 1 до 100/);
+  assert.throws(() => dimQuery({ percent: 30, hold: 3600 }));
+  const seen: { url?: string; init?: RequestInit } = {};
+  const r = await sendClock({ dim: { percent: 30, hold: 60 } }, fakeFetch(200, { confirmed: true, text: "0041", brightness_raw: 51 }, seen));
+  assert.equal(seen.url, "/api/clock/dim?brightness=30&hold=60");
+  assert.equal(seen.init?.method, "POST");
+  assert.equal(r.brightnessRaw, 51);
+  await assert.rejects(sendClock({ dim: { percent: 30, hold: 60 } }, fakeFetch(409, { message: "На дисплее сейчас не время (возможно, анимация Алисы)." }, seen)), /не время/);
+
+  const c = parseClock({ ...structuredClone(REAL), session: { text: "время", mode: "dim", hold_until_ms: 5, yielding: true } }) as ClockOk;
+  assert.deepEqual(c.session, { text: "время", holdUntil: 5, mode: "dim", yielding: true });
+  const old = parseClock({ ...structuredClone(REAL), session: { text: "HI", hold_until_ms: null } }) as ClockOk;
+  assert.deepEqual(old.session, { text: "HI", holdUntil: null, mode: "text", yielding: false }, "older backend");
+});
+
+test("verified mark: from the API field only, shown even while locked, never confused with availability", () => {
+  const LOCK = "Включается владельцем: ANE_CLOCK_WRITES=1 в ane.local.conf, панель только на localhost.";
+  const c = parseClock({ ...structuredClone(REAL), capabilities: [
+    { id: "dim_time", title: "Яркость штатного времени (временно)", status: "locked", note: LOCK, verified: true },
+    { id: "hold", title: "Удержание до 15 минут", status: "locked", note: LOCK, verified: false },
+    { id: "auto_brightness", title: "Автояркость часов", status: "unavailable", note: "нет API", verified: false },
+    { id: "read_display", title: "Чтение дисплея", status: "available", note: "32 сегмента", verified: true },
+    { id: "indicators", title: "Индикаторы", status: "locked", note: LOCK },
+    { id: "spoof", title: "Поддельная отметка", status: "available", note: "", verified: "yes" },
+  ] }) as ClockOk;
+  assert.deepEqual(c.capabilities.map((x) => [x.id, x.verified]),
+    [["dim_time", true], ["hold", false], ["auto_brightness", false], ["read_display", true], ["indicators", false], ["spoof", false]],
+    "only a literal true counts; a missing field is unverified");
+
+  const html = renderToStaticMarkup(createElement(ClockCaps, { caps: c.capabilities }));
+  const item = (id: string) => {
+    const title = c.capabilities.find((x) => x.id === id)!.title;
+    const at = html.indexOf(title);
+    return html.slice(at, html.indexOf("</li>", at));
+  };
+  assert.equal((html.match(/Проверено на колонке/g) ?? []).length, 2);
+  assert.match(item("dim_time"), /Проверено на колонке/);
+  assert.match(item("dim_time"), /Заблокировано/, "verified and locked at the same time: two separate marks");
+  assert.match(item("dim_time"), /ANE_CLOCK_WRITES=1/, "the lock note stays");
+  assert.match(item("dim_time"), /проверены изменение яркости \(5 %\) и ручной возврат.*Автовозврат по таймеру, смена минуты и анимации Алисы не проверены/);
+  for (const id of ["hold", "auto_brightness", "indicators", "spoof"]) {
+    assert.doesNotMatch(item(id), /Проверено на колонке|ручной возврат/, id);
+  }
+  assert.match(item("read_display"), /Проверено на колонке/);
+  assert.doesNotMatch(item("read_display"), /ручной возврат/, "the dim_time scope belongs to dim_time only");
+  assert.doesNotMatch(html, /style=/, "CSP: no inline styles");
 });

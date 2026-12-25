@@ -1,19 +1,29 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { PageProps } from "../App";
+import { DryRunButton } from "../components/DryRun";
 import { Icon } from "../components/Icon";
+import { RingMotion } from "../components/RingMotion";
 import { Badge, CapBadge, Dot, RangeField, Segmented } from "../components/ui";
 import { clockTime, freshnessLabel, type Freshness } from "../lib/freshness";
 import {
-  compareRing, describeRing, DISCOVERED_CAPS, frame, hexToRgb, isHex, ledLook, POSITIONS, PRESETS, ringGradient, scaleRgb, sendRgb,
-  SUPPORT_LABEL, toHex, type PresetId, type Rgb, type RgbCap, type RgbData, type RgbOk, type ShowRing, type Support,
+  compareRing, describeRing, describeRgbPlan, DISCOVERED_CAPS, expectedRing, isHex, ledLook, POSITIONS, planRgb, PRESETS, RING_DURATIONS, scaleRgb, sendRgb,
+  SUPPORT_LABEL, toHex, VERIFIED_RING, type PresetId, type Rgb, type RgbCap, type RgbData, type RgbOk, type ShowRing, type Support,
 } from "../lib/rgb";
+import { getRingPreview, previewColors, setRingPreview, useRingPreview, type RingMode } from "../lib/ringPreview";
 import { formatAgo } from "../lib/status";
 import { useFreshness, useLive, type LiveState } from "../lib/useLive";
 
 /* ---------- The ring, seen from above ---------- */
 
-const R = 100; // radius of the light ring in the 300×300 view
-const GAP = 5; // degrees between positions
+/*
+ * Top panel of the Station Mini 2 in a 300×300 view: housing r 122, top panel r 108.
+ * The RGB ring is the small ring around the Alice button in the CENTRE of the top
+ * panel (r 36 here), not the outer edge: the edge is only the housing. Six positions,
+ * as the speaker exposes them (sysfs mini2:*:ring1–6).
+ */
+export const RING_R = 36; // radius of the light ring
+const R = RING_R;
+const GAP = 12; // degrees between positions
 
 function arc(i: number, n: number, r = R) {
   const span = 360 / n;
@@ -62,44 +72,45 @@ export function RingTop({ colors, label, selected = null, onSelect, size = "lg",
       role={onSelect ? "group" : "img"} aria-label={label}>
       <defs>
         <radialGradient id={`${id}-spill`}>
-          <stop offset="0.55" stopColor={s.color} stopOpacity={s.alpha} />
+          <stop offset="0.3" stopColor={s.color} stopOpacity={s.alpha} />
           <stop offset="1" stopColor={s.color} stopOpacity="0" />
         </radialGradient>
         <radialGradient id={`${id}-top`} cx="0.42" cy="0.36" r="0.75">
           <stop offset="0" className="rt-top-0" />
           <stop offset="1" className="rt-top-1" />
         </radialGradient>
-        <filter id={`${id}-glow`} x="-40%" y="-40%" width="180%" height="180%">
-          <feGaussianBlur stdDeviation="9" />
+        <filter id={`${id}-glow`} x="-60%" y="-60%" width="220%" height="220%">
+          <feGaussianBlur stdDeviation="5" />
         </filter>
       </defs>
-      <circle r="150" fill={`url(#${id}-spill)`} />
       <circle r="122" className="rt-housing" />
       <circle r="112" className="rt-rim" />
       <circle r="108" fill={`url(#${id}-top)`} />
-      {/* volume −, Alice, volume + — the real buttons on the top panel */}
+      {/* light the ring throws on the top panel, centred on the Alice button */}
+      <circle r="96" fill={`url(#${id}-spill)`} />
+      {/* volume −, Alice, volume +, microphone — the real buttons on the top panel */}
       <g className="rt-keys" aria-hidden="true">
-        <rect x="-54" y="-1.6" width="16" height="3.2" rx="1.6" />
-        <circle r="9" fill="none" strokeWidth="3" />
-        <rect x="38" y="-1.6" width="16" height="3.2" rx="1.6" />
-        <rect x="44.4" y="-8" width="3.2" height="16" rx="1.6" />
-        <circle cy="-44" r="2.4" />
+        <rect x="-84" y="-1.6" width="16" height="3.2" rx="1.6" />
+        <circle className="rt-alice" r="17" fill="none" strokeWidth="3" />
+        <rect x="68" y="-1.6" width="16" height="3.2" rx="1.6" />
+        <rect x="74.4" y="-8" width="3.2" height="16" rx="1.6" />
+        <circle cy="-78" r="2.4" />
       </g>
       <g filter={`url(#${id}-glow)`} aria-hidden="true">
         {colors.map((c, i) => {
           const l = ledLook(c);
-          return <path key={i} d={arc(i, n)} stroke={l.color} strokeOpacity={l.alpha} strokeWidth="16" fill="none" strokeLinecap="round" />;
+          return <path key={i} d={arc(i, n)} stroke={l.color} strokeOpacity={l.alpha} strokeWidth="12" fill="none" strokeLinecap="round" />;
         })}
       </g>
       {colors.map((c, i) => {
         const l = ledLook(c);
         const hex = toHex(c);
-        const pos = labelAt(i, n, 134);
+        const pos = labelAt(i, n, R + 22);
         const body = (
           <>
             <path d={arc(i, n)} className="rt-slot" />
             {l.alpha > 0 && <path d={arc(i, n)} className="rt-led" stroke={l.color} strokeOpacity={l.alpha} />}
-            {selected === i && <path d={arc(i, n, R + 14)} className="rt-sel" />}
+            {selected === i && <path d={arc(i, n, R + 11)} className="rt-sel" />}
             <text x={pos.x} y={pos.y} className={`rt-num${selected === i ? " is-sel" : ""}`} aria-hidden="true">{i + 1}</text>
           </>
         );
@@ -118,7 +129,7 @@ export function RingTop({ colors, label, selected = null, onSelect, size = "lg",
 
 /* ---------- Requested frame ---------- */
 
-type Mode = "solid" | "positions" | "gradient" | "effect";
+type Mode = RingMode;
 const EFFECTS = PRESETS.filter((p) => p.id !== "static");
 const SWATCHES: { hex: string; name: string }[] = [
   { hex: "#8b5cf6", name: "Фиолетовый Алисы" },
@@ -188,7 +199,7 @@ type Fresh = Freshness & { now: number };
 const WHO: Record<RgbOk["controller"], string> = {
   ane: "ANE",
   idle: "никто: Quasar держит кольцо погашенным",
-  quasar: "Quasar (его анимация)",
+  quasar: "Quasar или эквалайзер Spotiya (не ANE)",
   unknown: "не определено: возврат подсветки не подтверждён",
 };
 
@@ -210,12 +221,27 @@ export function RingNow({ state, fresh, live, demo, request }: {
       : <p className="subtle">{state.error ?? "Читаю кольцо колонки…"}</p>;
   } else {
     const r = reading.ring;
+    const isVerifiedRequest =
+      !!request &&
+      request.percent === VERIFIED_RING.percent &&
+      expectedRing(request).every((c, i) => toHex(c) === toHex(expectedRing(VERIFIED_RING)[i]!));
+    const notSent =
+      (!reading.writesEnabled && reading.controller !== "ane") ||
+      (reading.presetOnly && reading.controller !== "ane");
     const cmp: { match: boolean | null; why: string } = !request
       ? { match: null, why: "Эффекты существуют только в предпросмотре — сравнивать с колонкой нечего." }
       : !reading.writesEnabled && reading.controller !== "ane"
       ? { match: null, why: "Запись выключена: запрошенное существует только в предпросмотре и на колонку не отправлялось." }
-      : current ? compareRing(request, reading)
-      : { match: null, why: `Сравнение — только по свежему чтению. Последнее чтение было в ${clockTime(fresh.okAt!)}.` };
+      : !current
+      ? { match: null, why: `Сравнение — только по свежему чтению. Последнее чтение было в ${clockTime(fresh.okAt!)}.` }
+      : reading.presetOnly && reading.controller !== "ane"
+      ? {
+          match: null,
+          why: isVerifiedRequest
+            ? "Проверенный синий кадр #2f54ff · 10 % готов к отправке; сейчас кольцо в штатном состоянии."
+            : "В этом режиме редактор работает как предпросмотр: на колонке разрешён только проверенный синий кадр #2f54ff · 10 % · 10 с.",
+        }
+      : compareRing(reading.presetOnly ? VERIFIED_RING : request, reading);
     body = (
       <>
         {!current && (
@@ -242,7 +268,12 @@ export function RingNow({ state, fresh, live, demo, request }: {
               </div>
               <div>
                 <dt>Кто управляет</dt>
-                <dd>{WHO[reading.controller]}</dd>
+                <dd>
+                  {WHO[reading.controller]}
+                  {reading.expiresAt !== null && (
+                    <span className="subtle"> · ANE вернёт кольцо в {clockTime(reading.expiresAt)}</span>
+                  )}
+                </dd>
               </div>
               <div>
                 <dt>Триггеры ядра</dt>
@@ -255,10 +286,12 @@ export function RingNow({ state, fresh, live, demo, request }: {
                 </div>
               )}
             </dl>
-            <div className={`cmp cmp--${cmp.match ? "ok" : "diff"}`} role="status" aria-labelledby={`${ids}-cmp`}>
+            <div className={cmp.match === null ? "cmp" : `cmp cmp--${cmp.match ? "ok" : "diff"}`} role="status" aria-labelledby={`${ids}-cmp`}>
               <span id={`${ids}-cmp`} className="cmp__head">
-                <Dot tone={cmp.match ? "ok" : "warn"} />{" "}
-                {cmp.match === null ? (reading.writesEnabled || !request ? "Не проверено" : "Не отправлялось") : cmp.match ? "Совпадает с запрошенным" : "Отличается от запрошенного"}
+                <Dot tone={cmp.match === null ? (current ? "idle" : "warn") : cmp.match ? "ok" : "warn"} />{" "}
+                {cmp.match === null
+                  ? (!request || !current ? "Не проверено" : notSent ? "Не отправлялось" : "Не проверено")
+                  : cmp.match ? "Совпадает с запрошенным" : "Отличается от запрошенного"}
               </span>
               <span className="cmp__why">{cmp.why}</span>
             </div>
@@ -298,7 +331,7 @@ export function CapabilityMatrix({ caps, fromDevice }: { caps: RgbCap[]; fromDev
         <h2 id={`${ids}-t`}>Что умеет кольцо</h2>
         <p className="subtle small">
           {fromDevice ? "Ответ бэкенда для этой колонки." : "По исследованию ANE-06; колонка сейчас не опрашивается."}{" "}
-          «Подтверждено» — только то, что ANE проверил сам.
+          «Проверено на колонке» описывает результат проверки. Доступность показана отдельно.
         </p>
       </header>
       <table className="capmatrix__table">
@@ -328,29 +361,41 @@ export function CapabilityMatrix({ caps, fromDevice }: { caps: RgbCap[]; fromDev
 
 /* ---------- Owner-enabled actions ---------- */
 
+const DURATION_LABEL: Record<number, string> = { 10: "10 с", 60: "1 мин", 300: "5 мин", 900: "15 мин" };
+
 type Feedback = { tone: "ok" | "warn" | "bad"; text: string } | null;
+
+export const ringPlanTarget = (request: ShowRing | null, presetOnly: boolean, duration: number): ShowRing | null =>
+  request && (presetOnly ? request : { ...request, duration });
 
 export function RingActions({ rgb, current, request, live, refresh }: {
   rgb: RgbData | null; current: boolean; request: ShowRing | null; live: boolean; refresh: () => void;
 }) {
   const ids = useId();
+  const [duration, setDuration] = useState(300);
   const [pending, setPending] = useState<"show" | "restore" | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const ok = rgb?.state === "ok" ? rgb : null;
+  const presetOnly = rgb?.presetOnly ?? true;
+  const selected = presetOnly ? VERIFIED_RING : request && { ...request, duration };
+  const planRequest = ringPlanTarget(request, presetOnly, duration);
+  const seconds = presetOnly ? VERIFIED_RING.duration : duration;
   const busyQuasar = ok?.controller === "quasar";
-  const canShow = !!ok && current && !!request && !busyQuasar && ok.triggersFree && pending === null;
+  const canShow = !!ok && current && !!selected && !busyQuasar && ok.triggersFree && pending === null
+    && (!presetOnly || (ok.controller === "idle" && !ok.restorePending));
   const canRestore = !!ok && ok.restorePending && pending === null;
 
   async function run(kind: "show" | "restore") {
     setPending(kind);
     setFeedback(null);
     try {
-      const r = await sendRgb(kind === "restore" ? "restore" : { show: request! });
-      setFeedback(!r.written
-        ? { tone: "ok", text: "Quasar уже перерисовал кольцо своей анимацией — ANE ничего не записывал и снимок сбросил." }
+      const r = await sendRgb(kind === "restore" ? "restore" : { show: selected! });
+      setFeedback(!r.written && r.confirmed
+        ? { tone: "ok", text: "Кольцо уже вернулось к штатному состоянию или управляется Quasar." }
         : r.confirmed
-          ? { tone: "ok", text: kind === "restore" ? "Колонка подтвердила: кольцо возвращено к состоянию до ANE." : "Колонка подтвердила все шесть позиций." }
-          : { tone: "warn", text: "Запись отправлена, но чтение показало другое. Возможно, Quasar начал анимацию — проверьте блок «Кольцо сейчас»." });
+          ? { tone: "ok", text: kind === "restore" ? "Колонка подтвердила: кольцо возвращено к состоянию до ANE."
+              : `Колонка подтвердила все шесть позиций. Таймер возврата — ${DURATION_LABEL[seconds]}.` }
+          : { tone: "warn", text: "Состояние кольца не подтверждено. Проверьте блок «Кольцо сейчас»." });
     } catch (error) {
       setFeedback({ tone: "bad", text: error instanceof Error ? error.message : "Не удалось выполнить операцию." });
     } finally {
@@ -364,29 +409,53 @@ export function RingActions({ rgb, current, request, live, refresh }: {
     return (
       <div className="write-lock">
         <div className="row">
-          <span className="subtle small">Запись на колонку</span>
+          <Badge tone="ok">Проверено на колонке</Badge>
           <CapBadge status="locked" />
         </div>
         <p className="write-lock__reason" id={`${ids}-lock`}>
           <Icon name="lock" size={14} />
           <span>
-            Кольцо найдено и читается. Запись выключена, пока владелец не одобрит физический тест:{" "}
-            <code>ANE_RGB_WRITES=1</code> в <code>ane.local.conf</code> и перезапуск бэкенда.
+            Владелец разрешает проверенный синий кадр через <code>RGB_PRESET=1</code> в{" "}
+            <code>launcher.conf</code>. Разрешение применяется после перезапуска ANE.
           </span>
         </p>
-        <button className="btn" disabled aria-describedby={`${ids}-lock`}>Зажечь на колонке</button>
+        <button className="btn" disabled aria-describedby={`${ids}-lock`}>Синий #2f54ff · 10 % · 10 с</button>
+        {request
+          ? <DryRunButton run={() => planRgb(request).then(describeRgbPlan)} />
+          : <p className="field__help">Эффекты — только предпросмотр: проверять нечего, на колонку они не пишутся.</p>}
       </div>
     );
   }
   return (
     <div className="devact">
-      {!request && <p className="field__help">Эффекты — только предпросмотр: потоковая запись кадров на колонку не проверена.</p>}
-      {request && !current && ok && <p className="field__help">Запись станет доступна после свежего чтения кольца.</p>}
+      {presetOnly && (
+        <>
+          <div className="row"><Badge tone="ok">Проверено на колонке</Badge><CapBadge status="available" /></div>
+          <p className="field__help">Проверенный кадр на колонке: синий #2f54ff при 10% на 10 секунд. Редактор выше управляет предпросмотром.</p>
+        </>
+      )}
+      {!presetOnly && !request && <p className="field__help">Эффекты — только предпросмотр.</p>}
+      {selected && !current && ok && <p className="field__help">Запись станет доступна после свежего чтения кольца.</p>}
       {busyQuasar && <p className="field__help">Сейчас кольцом управляет Quasar. ANE не рисует поверх его анимаций.</p>}
+      {presetOnly && ok?.restorePending && <p className="field__help">Дождитесь возврата текущего кадра или верните подсветку кнопкой ниже.</p>}
       <button className="btn btn--primary" onClick={() => void run("show")} disabled={!canShow} aria-busy={pending === "show"}>
         <Icon name="send" size={15} className={pending === "show" ? "spin" : ""} />
-        {pending === "show" ? "Отправляю…" : "Зажечь на колонке"}
+        {pending === "show" ? "Отправляю…" : presetOnly ? "Зажечь синий на 10 с" : `Зажечь на колонке, ${DURATION_LABEL[duration]}`}
       </button>
+      {!presetOnly && <Segmented<string>
+        wide
+        label="Сколько держать цвет"
+        value={String(duration)}
+        onChange={(v) => setDuration(Number(v))}
+        options={(ok?.durations.length ? ok.durations : RING_DURATIONS).map((d) => ({ value: String(d), label: DURATION_LABEL[d] ?? `${d} с` }))}
+      />}
+      <p className="field__help">
+        Одна запись, без цикла. Любая анимация Алисы, громкости или эквалайзер Spotiya заменяют цвет — ANE не рисует
+        поверх них и по истечении не трогает чужое кольцо.
+      </p>
+      {planRequest
+        ? <DryRunButton run={() => planRgb(planRequest).then(describeRgbPlan)} />
+        : presetOnly && <p className="field__help">Эффекты — только предпросмотр: проверять нечего, на колонку они не пишутся.</p>}
       {ok?.restoreError && (
         <p className="feedback feedback--warn" role="status">
           Возврат не подтверждён: {ok.restoreError} Снимок сохранён — нажмите «Вернуть подсветку» ещё раз.
@@ -413,15 +482,19 @@ const MODE_HELP: Record<Mode, string> = {
 };
 
 export function RgbStudio({ status, demo }: PageProps) {
-  const [mode, setMode] = useState<Mode>("solid");
-  const [solid, setSolid] = useState("#8b5cf6");
-  const [positions, setPositions] = useState<string[]>(() => ringGradient(hexToRgb("#8b5cf6"), hexToRgb("#1fc8ff")).map(toHex));
+  // The preview request lives in a shared store (lib/ringPreview.ts) so the Dashboard's 3D station
+  // can show it too — labelled as a preview. It never reaches the speaker from there.
+  const preview = useRingPreview();
+  const { mode, solid, positions, gradA, gradB, effect, speed, percent } = preview;
+  const setMode = (v: Mode) => setRingPreview({ mode: v });
+  const setSolid = (v: string) => setRingPreview({ solid: v });
+  const setPositions = (f: (p: string[]) => string[]) => setRingPreview({ positions: f(getRingPreview().positions) });
+  const setGradA = (v: string) => setRingPreview({ gradA: v });
+  const setGradB = (v: string) => setRingPreview({ gradB: v });
+  const setEffect = (v: PresetId) => setRingPreview({ effect: v });
+  const setSpeed = (v: number) => setRingPreview({ speed: v });
+  const setPercent = (v: number) => setRingPreview({ percent: v });
   const [selected, setSelected] = useState(0);
-  const [gradA, setGradA] = useState("#ff3ea5");
-  const [gradB, setGradB] = useState("#2f54ff");
-  const [effect, setEffect] = useState<PresetId>("alice");
-  const [speed, setSpeed] = useState(1);
-  const [percent, setPercent] = useState(60);
   const [running, setRunning] = useState(() => !reducedMotion());
   const ids = useId();
 
@@ -430,10 +503,7 @@ export function RgbStudio({ status, demo }: PageProps) {
   const fresh = useFreshness("rgb", rgb);
   const t = useAnimationTime(mode === "effect" && running);
 
-  const colors: Rgb[] = mode === "solid" ? Array.from({ length: POSITIONS }, () => hexToRgb(solid))
-    : mode === "positions" ? positions.map(hexToRgb)
-    : mode === "gradient" ? ringGradient(hexToRgb(gradA), hexToRgb(gradB))
-    : frame({ preset: effect, t, speed, color: hexToRgb(solid), ledCount: POSITIONS });
+  const colors = previewColors(preview, t);
   const request: ShowRing | null = mode === "effect" ? null : { colors, percent };
   // Exactly the PWM values the backend would write (integers, same rounding as rgb.rs).
   const shown = colors.map((c) => scaleRgb(c, percent));
@@ -531,6 +601,9 @@ export function RgbStudio({ status, demo }: PageProps) {
         <section className="panel__section" aria-labelledby={`${ids}-dev`}>
           <h2 className="panel__section-title" id={`${ids}-dev`}>Колонка</h2>
           <RingActions rgb={rgb.value} current={fresh.kind === "live"} request={request} live={live} refresh={rgb.retry} />
+          {live && rgb.value?.writesEnabled && !(rgb.value.state === "ok" && rgb.value.presetOnly) && (
+            <RingMotion color={solid} percent={percent} refresh={rgb.retry} />
+          )}
         </section>
       </div>
     </div>

@@ -104,18 +104,30 @@ export function BrandMark({
     };
     let raf = 0,
       last = 0,
-      wanted = 0;
+      wanted = 0,
+      awake = 0;
     const frame = (now: number) => {
-      raf = requestAnimationFrame(frame);
+      raf = 0;
+      if (document.hidden) return;
+      // breathes for a while after the last touch, then comes to rest: no frames, no CPU
+      if (now < awake) raf = requestAnimationFrame(frame);
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
-      if (document.hidden) return;
       pulse.time += dt;
       pulse.near += (wanted - pulse.near) * (1 - Math.exp(-dt * 11));
       pulse.burst *= Math.exp(-dt * 5.2);
       shape.setAttribute("d", brackets(table, pulse));
     };
+    const wake = () => {
+      awake = performance.now() + 5000;
+      if (raf || document.hidden) return;
+      raf = requestAnimationFrame((now) => {
+        last = now;
+        frame(now);
+      });
+    };
     const move = (e: PointerEvent) => {
+      wake();
       const box = node.getBoundingClientRect(),
         x = e.clientX - box.left - box.width / 2,
         y = e.clientY - box.top - box.height / 2,
@@ -126,16 +138,16 @@ export function BrandMark({
     };
     const press = () => {
       pulse.burst = 1;
+      wake();
     };
-    raf = requestAnimationFrame((now) => {
-      last = now;
-      frame(now);
-    });
+    wake();
+    document.addEventListener("visibilitychange", wake);
     window.addEventListener("pointermove", move, { passive: true });
     node.addEventListener("pointerdown", press);
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("pointermove", move);
+      document.removeEventListener("visibilitychange", wake);
       node.removeEventListener("pointerdown", press);
     };
   }, [table]);

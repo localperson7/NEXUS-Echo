@@ -6,6 +6,7 @@ export interface FetchOptions {
   refresh?: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 /** GET /api/status — the only call the UI makes in ANE-00. Read-only. */
@@ -16,12 +17,17 @@ export async function fetchStatus(opts: FetchOptions = {}): Promise<StatusPayloa
   const url = `/api/status${params.size ? `?${params}` : ""}`;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 8000);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, ctrl.signal]) : ctrl.signal;
   const doFetch = opts.fetchImpl ?? fetch;
   try {
-    const res = await doFetch(url, { method: "GET", signal: ctrl.signal, cache: "no-store" });
+    signal.throwIfAborted();
+    const res = await doFetch(url, { method: "GET", signal, cache: "no-store" });
     if (!res.ok) throw new Error(`Бэкенд ответил HTTP ${res.status}`);
-    return parseStatus(await res.json());
+    const raw: unknown = await res.json();
+    signal.throwIfAborted();
+    return parseStatus(raw);
   } catch (e) {
+    if (opts.signal?.aborted) throw opts.signal.reason;
     if (e instanceof PayloadError) throw new Error(`Некорректный ответ бэкенда: ${e.message}`);
     if (e instanceof DOMException && e.name === "AbortError") throw new Error("Бэкенд не ответил вовремя");
     if (e instanceof TypeError) throw new Error("Нет связи с бэкендом ANE (запущен ли ane-backend?)");
